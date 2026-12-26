@@ -4,12 +4,70 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { parse } from '../../../../../base/common/json.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { createTextModel } from '../../../../../editor/test/common/testTextModel.js';
 import { parseLanguageModelsProviderGroups } from '../../browser/languageModelsConfigurationService.js';
+import { canSetUpLocalChatModels, updateLocalChatModelsConfiguration } from '../../common/localChatModelsConfiguration.js';
 
 suite('LanguageModelsConfiguration', () => {
 	const testDisposables = ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('first-run Chat disablement allows local model setup, unlike explicit opt-outs and BYOK restrictions', () => {
+		const initial = { installed: true, disabled: true, completed: false };
+		assert.deepStrictEqual({
+			initial: canSetUpLocalChatModels(initial, true),
+			disabledAfterSetup: canSetUpLocalChatModels({ ...initial, completed: true }, true),
+			workspaceDisabled: canSetUpLocalChatModels({ ...initial, disabledInWorkspace: true }, true),
+			hidden: canSetUpLocalChatModels({ ...initial, hidden: true }, true),
+			restricted: canSetUpLocalChatModels(initial, false)
+		}, { initial: true, disabledAfterSetup: false, workspaceDisabled: false, hidden: false, restricted: false });
+	});
+
+	test('local models register once, refresh the authenticated endpoint and preserve other providers', () => {
+		const unrelated = { name: 'Personal', vendor: 'customendpoint', models: [{ id: 'other' }] };
+		const original = `[\n// Keep this provider\n${JSON.stringify(unrelated)},\n]`;
+		const endpoint = { ids: ['inkling-2-mini'], contextSizes: { 'inkling-2-mini': 131072 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		const first = updateLocalChatModelsConfiguration(original, endpoint);
+		const next = { ...endpoint, ids: ['qwen4-35b-a3b', 'inkling-2-mini'], url: 'http://127.0.0.1:55301/v1/chat/completions' };
+		const updated = updateLocalChatModelsConfiguration(first, next);
+		assert.deepStrictEqual({
+			keepsComment: updated.includes('// Keep this provider'),
+			credentialsInFile: updated.includes(endpoint.apiKey),
+			idempotent: updateLocalChatModelsConfiguration(updated, next) === updated,
+			providers: parse(updated),
+			disabled: parse(updateLocalChatModelsConfiguration(updated, undefined))
+		}, {
+			keepsComment: true, credentialsInFile: false, idempotent: true,
+			providers: [unrelated, {
+				vendor: 'customendpoint', name: 'VS Code Local Models', apiKey: '${input:chat.lm.secret.vscodeLocalModels}',
+				models: [
+					{ id: 'qwen4-35b-a3b', name: 'Qwen 4 35B', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 32768, maxInputTokens: 24576, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'low', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+					{ id: 'inkling-2-mini', name: 'Inkling 2 Mini', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 131072, maxInputTokens: 122880, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'high' }
+				]
+			}],
+			disabled: [unrelated]
+		});
+	});
+
+	test('unchecking one installed model preserves the other model and per-model preferences', () => {
+		const endpoint = { ids: ['muse-glimmer-1.5-30b', 'inkling-2-mini'], contextSizes: { 'muse-glimmer-1.5-30b': 65536 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		const settings = { 'muse-glimmer-1.5-30b': { contextSize: 65536 } };
+		const [group] = parse(updateLocalChatModelsConfiguration('[]', endpoint));
+		const onlyInkling = updateLocalChatModelsConfiguration(JSON.stringify([{ ...group, settings }]), { ...endpoint, ids: ['inkling-2-mini'] });
+		const restored = updateLocalChatModelsConfiguration(onlyInkling, endpoint);
+		assert.deepStrictEqual([parse(onlyInkling), parse(restored)], [
+			[{ ...group, settings, models: [group.models[1]] }],
+			[{ ...group, settings }]
+		]);
+	});
+
+	test('local models do not overwrite invalid files or similarly named user endpoints', () => {
+		const endpoint = { ids: ['inkling-2-mini'], contextSizes: {}, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		for (const text of ['[', '{}', '[{"vendor":"customendpoint","name":"VS Code Local Models","models":[]}]']) {
+			assert.throws(() => updateLocalChatModelsConfiguration(text, endpoint));
+		}
+	});
 
 	test('parseLanguageModelsConfiguration - empty', () => {
 		const model = testDisposables.add(createTextModel('[]'));

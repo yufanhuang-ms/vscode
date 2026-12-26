@@ -451,7 +451,7 @@ export class AgentHostUtilityModelService implements IAgentHostUtilityModelServi
 			modelOptions,
 		};
 		return this._reportByokChatCompletion(context, request, `${vendor}/${modelId}`, cancellationToken, async () => {
-			const result = await connection.chat(bridgeRequest);
+			const result = await connection.chat(bridgeRequest, cancellationToken);
 			return {
 				text: result.output.flatMap(item => item.type === 'message' ? item.content.map(part => part.text) : []).join(''),
 				usage: result.usage,

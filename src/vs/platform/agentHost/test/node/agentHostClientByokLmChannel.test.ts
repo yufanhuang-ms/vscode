@@ -4,11 +4,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import type { IChannel } from '../../../../base/parts/ipc/common/ipc.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { NullLogService } from '../../../log/common/log.js';
-import type { IAgentHostByokLmHandler, IByokLmChatRequest, IByokLmChatResult, IByokLmModelInfo, IByokLmStreamDelta } from '../../common/agentHostByokLm.js';
+import type { IAgentHostByokLmHandler, IByokLmChatRequest, IByokLmModelInfo, IByokLmStreamDelta } from '../../common/agentHostByokLm.js';
 import { AgentHostClientByokLmChannel, createAgentHostClientByokLmConnection } from '../../common/agentHostClientByokLmChannel.js';
 
 suite('agentHostClientByokLmChannel', () => {
@@ -16,12 +17,12 @@ suite('agentHostClientByokLmChannel', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	function handlerOf(
-		chat: (request: IByokLmChatRequest) => Promise<IByokLmChatResult>,
+		chat: IAgentHostByokLmHandler['chat'],
 		listModels: () => Promise<IByokLmModelInfo[]> = async () => [],
 		onDidChangeModels?: Event<void>,
 		onDidDelta?: Event<IByokLmStreamDelta>,
 	): IAgentHostByokLmHandler {
-		return { _serviceBrand: undefined, chat: (request) => chat(request), listModels: () => listModels(), onDidChangeModels, onDidDelta: onDidDelta ?? Event.None };
+		return { _serviceBrand: undefined, chat, listModels: () => listModels(), onDidChangeModels, onDidDelta: onDidDelta ?? Event.None };
 	}
 
 	/** Resolves once the channel's async snapshot publish has settled. */
@@ -35,8 +36,8 @@ suite('agentHostClientByokLmChannel', () => {
 	function bridge(handler: IAgentHostByokLmHandler) {
 		const server = new AgentHostClientByokLmChannel(handler, new NullLogService());
 		const channel: IChannel = {
-			call<T>(command: string, arg?: unknown): Promise<T> {
-				return server.call<T>(null, command, arg);
+			call<T>(command: string, arg?: unknown, token?: CancellationToken): Promise<T> {
+				return server.call<T>(null, command, arg, token);
 			},
 			listen<T>(event: string): Event<T> {
 				// Mirror ChannelClient.listen: defer to the server channel only when
@@ -71,7 +72,7 @@ suite('agentHostClientByokLmChannel', () => {
 				{ type: 'message', role: 'user', content: [{ type: 'text', text: 'ping' }] },
 			],
 		};
-		const result = await connection.chat(request);
+		const result = await connection.chat(request, CancellationToken.None);
 
 		assert.deepStrictEqual(seen, request);
 		assert.deepStrictEqual(result, {
@@ -86,8 +87,24 @@ suite('agentHostClientByokLmChannel', () => {
 
 	test('forwards a bridge error result unchanged', async () => {
 		const connection = bridge(handlerOf(async () => ({ output: [], error: 'no model' })));
-		const result = await connection.chat({ vendor: 'v', modelId: 'm', input: [] });
+		const result = await connection.chat({ vendor: 'v', modelId: 'm', input: [] }, CancellationToken.None);
 		assert.strictEqual(result.error, 'no model');
+	});
+
+	test('cancelling one request reaches only its provider call', async () => {
+		const first = store.add(new CancellationTokenSource());
+		const second = store.add(new CancellationTokenSource());
+		const connection = bridge(handlerOf(async (_request, token) => {
+			await flush();
+			CancellationToken.throwIfCanceled(token);
+			return { output: [] };
+		}));
+		const request = { vendor: 'acme', modelId: 'm', input: [] };
+		const cancelled = connection.chat(request, first.token);
+		const active = connection.chat(request, second.token);
+		first.cancel();
+		await assert.rejects(cancelled, { name: 'Canceled' });
+		assert.deepStrictEqual(await active, { output: [] });
 	});
 
 	test('streams handler deltas tagged with the request they belong to', async () => {

@@ -320,7 +320,8 @@ export interface IAgentHostByokLmHandler {
  * same output incrementally for consumers that must not wait for it.
  */
 export interface IByokLmBridgeConnection {
-	chat(request: IByokLmChatRequest): Promise<IByokLmChatResult>;
+	/** Cancellation stops the provider request, including an already streaming response. */
+	chat(request: IByokLmChatRequest, token: CancellationToken): Promise<IByokLmChatResult>;
 	/** Emits the renderer's current BYOK model snapshot on subscribe and on every change. */
 	readonly onDidChangeModels: Event<IByokLmModelInfo[]>;
 	/** Emits each streamed delta, tagged with the `requestId` it belongs to. */

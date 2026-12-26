@@ -659,6 +659,16 @@
 	cursor: initial;
 }
 
+.settings-editor .setting-installation-status {
+	margin-inline-start: var(--vscode-spacing-size80);
+	overflow-wrap: anywhere;
+}
+
+.settings-editor .setting-installation-status .codicon-check {
+	color: var(--vscode-testing-iconPassed);
+	margin-inline-end: var(--vscode-spacing-size40);
+}
+
 .settings-editor > .settings-body .settings-tree-container .setting-item-bool .setting-value-checkbox {
 	height: 18px;
 	width: 18px;

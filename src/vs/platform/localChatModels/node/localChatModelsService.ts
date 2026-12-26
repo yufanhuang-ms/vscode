@@ -1,0 +1,464 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { ChildProcess, fork } from 'child_process';
+import { randomInt, randomUUID } from 'crypto';
+import { constants, promises as fs } from 'fs';
+import { RunOnceScheduler, Sequencer, SequencerByKey, timeout } from '../../../base/common/async.js';
+import { abortOnDispose } from '../../../base/common/cancellation.js';
+import { toErrorMessage } from '../../../base/common/errorMessage.js';
+import { Emitter, Event } from '../../../base/common/event.js';
+import { Disposable, DisposableMap, DisposableSet, DisposableStore, MutableDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+import { FileAccess } from '../../../base/common/network.js';
+import { equals } from '../../../base/common/objects.js';
+import { dirname, isAbsolute, join } from '../../../base/common/path.js';
+import { isMacintosh, isWindows } from '../../../base/common/platform.js';
+import { StreamSplitter } from '../../../base/node/nodeStreams.js';
+import { findFreePortFaster } from '../../../base/node/ports.js';
+import { localize } from '../../../nls.js';
+import { LocalModelLlamaServerPathSettingId } from '../../agentHost/common/localModel.js';
+import { LocalModelDownloadError, ModelDownloader, RequestServiceHttpClient } from '../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
+import { buildProbeEnvironment } from '../../agentHost/node/copilot/localModelBridge/shim/llamaCppRuntime.js';
+import { IConfigurationService } from '../../configuration/common/configuration.js';
+import { INativeEnvironmentService } from '../../environment/common/environment.js';
+import { ILogService } from '../../log/common/log.js';
+import { IRequestService } from '../../request/common/request.js';
+import { ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../common/localChatModels.js';
+
+type LocalChatModel = typeof localChatModels[number];
+
+/** The single-slot router forwards each worker's native prompt progress prefixed by its port. */
+export class LocalChatPrefillProgress {
+	private latest: { port: string; task: number; percent: number } | undefined;
+
+	acceptLine(line: string): void {
+		const slot = /^\[\s*(?<port>\d+)\]\s+.*?\bslot\s+\w+:\s+id\s+\d+\s+\|\s+task\s+(?<task>\d+)\s+\|\s+(?<message>.*)/.exec(line)?.groups;
+		if (!slot) {
+			return;
+		}
+		if (slot.message.startsWith('processing task') || slot.message.startsWith('stop processing')) {
+			this.latest = undefined;
+			return;
+		}
+		const match = /^prompt processing(?: progress)?, .*?\bprogress = (?<fraction>\d+(?:\.\d+)?)(?:,|$)/.exec(slot.message);
+		const fraction = Number(match?.groups?.fraction);
+		if (fraction >= 0 && fraction <= 1) {
+			// llama.cpp rounds to two decimals and may report 1.00 before the final batch.
+			this.latest = { port: slot.port, task: Number(slot.task), percent: Math.min(99, Math.round(fraction * 100)) };
+		}
+	}
+
+	getPercent(args: unknown, task: unknown): number | undefined {
+		if (!this.latest || this.latest.task !== task || !Array.isArray(args)) {
+			return undefined;
+		}
+		const index = args.indexOf('--port');
+		return index >= 0 && args[index + 1] === this.latest.port ? this.latest.percent : undefined;
+	}
+}
+
+/** Only query slots for an already loaded model. A status check must never load or evict weights. */
+export async function readLocalChatInferenceStatus(id: string, request: (path: string) => Promise<unknown>, progress?: LocalChatPrefillProgress): Promise<LocalChatInferenceStatus> {
+	const models = await request('/models');
+	if (!isRecord(models) || !Array.isArray(models.data)) {
+		return { phase: 'unavailable' };
+	}
+	const model = models.data.find(entry => entry?.id === id);
+	const status = model?.status;
+	switch (status?.value) {
+		case 'unloaded': return { phase: status.failed ? 'failed' : 'unloaded' };
+		case 'loading': return { phase: 'loading' };
+		case 'sleeping': return { phase: 'sleeping' };
+		case 'loaded': break;
+		default: return { phase: 'unavailable' };
+	}
+
+	const slots = await request(`/slots?model=${encodeURIComponent(id)}&autoload=false`);
+	if (!Array.isArray(slots) || !slots.length || !slots.every(slot => typeof slot?.is_processing === 'boolean')) {
+		return { phase: 'unavailable' };
+	}
+	// Idle slots retain counters from the previous generation.
+	const active = slots.find(slot => slot.is_processing);
+	if (!active) {
+		return { phase: 'idle' };
+	}
+	const next = Array.isArray(active.next_token) ? active.next_token[0] : active.next_token;
+	const decoded = next?.n_decoded;
+	if (decoded === 0) {
+		const percent = progress?.getPercent(status.args, active.id_task);
+		if (percent !== undefined) {
+			return { phase: 'prefilling', percent };
+		}
+		// /slots reports the growing prompt buffer, not the total input length.
+		const processedTokens = active.n_prompt_tokens_processed;
+		return Number.isSafeInteger(processedTokens) && processedTokens > 0 ? { phase: 'prefilling', processedTokens } : { phase: 'prefilling' };
+	}
+	return { phase: typeof decoded === 'number' && decoded > 0 ? 'decoding' : 'busy' };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function createLocalChatPreset(models: readonly LocalChatModel[], contextSizes: Readonly<Record<string, number>>): string {
+	return ['version = 1', ...models.map(model => `[${model.id}]\nmodel = ${model.id}/${model.files[0].relativePath}\nctx-size = ${localChatContextSize(contextSizes[model.id])}`)].join('\n');
+}
+
+export function isLocalChatModelUrl(value: string): boolean {
+	const url = URL.parse(value);
+	return !!url && url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.hash
+		&& (url.hostname === 'huggingface.co' || url.hostname.endsWith('.cdn.hf.co') || url.hostname === 'cas-bridge.xethub.hf.co');
+}
+
+async function resolveServerPath(configured: string | undefined): Promise<string> {
+	const candidates = configured ? [configured] : isMacintosh ? ['/opt/homebrew/bin/llama-server', '/usr/local/bin/llama-server'] : [];
+	for (const candidate of candidates) {
+		if (isAbsolute(candidate)) {
+			try {
+				await fs.access(candidate, constants.X_OK);
+				if ((await fs.stat(candidate)).isFile()) {
+					return candidate;
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+					throw error;
+				}
+			}
+		}
+	}
+	throw new Error(localize('localChatModels.path', "Install llama.cpp and set {0} to the absolute path of llama-server.", LocalModelLlamaServerPathSettingId));
+}
+
+/** One authenticated, lazy-loading llama.cpp router shared by the desktop windows. */
+class LocalChatRouter extends Disposable {
+	private readonly apiKey = randomUUID();
+	private readonly prefill = new LocalChatPrefillProgress();
+	private child: ChildProcess | undefined;
+	private directory: string | undefined;
+	private baseUrl = '';
+
+	constructor(
+		private readonly home: string,
+		private readonly temp: string,
+		private readonly log: ILogService,
+		private readonly onExit: (error: Error) => void,
+	) {
+		super();
+	}
+
+	async serve(binary: string, models: readonly LocalChatModel[], contextSizes: Readonly<Record<string, number>>): Promise<ILocalChatEndpoint> {
+		if (!this.directory) {
+			const directory = await fs.mkdtemp(join(this.temp, 'vscode-local-models-'));
+			if (this._store.isDisposed) {
+				await fs.rmdir(directory);
+				throw new Error(localize('localChatModels.stopped', "Local model server stopped."));
+			}
+			this.directory = directory;
+		}
+		const preset = join(this.directory, 'models.ini');
+		// Only list verified, selected weights, never scan the user's model library.
+		await fs.writeFile(preset, createLocalChatPreset(models, contextSizes));
+		if (!this.child) {
+			const port = await findFreePortFaster(randomInt(49152, 65000), 10, 5000);
+			if (!port || this._store.isDisposed) {
+				throw new Error(localize('localChatModels.port', "Could not allocate a local model server port."));
+			}
+			this.baseUrl = `http://127.0.0.1:${port}`;
+			// The supervisor owns the process tree and observes IPC disconnect even if Electron kills this process.
+			const child = this.child = fork(FileAccess.asFileUri('vs/platform/localChatModels/node/localChatModelProcessMain.js').fsPath, [
+				this.directory, binary,
+				'--host', '127.0.0.1', '--port', String(port), '--offline', '--no-webui',
+				'--models-max', '1',
+				'--parallel', '1', '--jinja'
+			], {
+				cwd: this.home, detached: !isWindows, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+				env: { ...buildProbeEnvironment(process.platform, process.env, dirname(binary), this.temp, this.apiKey), ELECTRON_RUN_AS_NODE: '1' }
+			});
+			child.stderr!.on('data', (data: Buffer) => this.log.error('[LocalChatModels] Supervisor:', data.toString()));
+			const lines = child.stdout!.pipe(new StreamSplitter('\n'));
+			this._register(toDisposable(() => lines.destroy()));
+			lines.on('data', (line: Buffer) => this.prefill.acceptLine(line.toString()));
+			child.once('error', error => this.onExit(error));
+			child.once('exit', code => {
+				if (!this._store.isDisposed) {
+					this.onExit(new Error(localize('localChatModels.exit', "llama-server exited unexpectedly (code {0}). Check your llama.cpp installation.", code)));
+				}
+			});
+			await this.waitForStartup();
+		}
+
+		const body = await this.request('/models?reload=1', AbortSignal.timeout(10000));
+		const entries = isRecord(body) && Array.isArray(body.data) ? body.data : [];
+		if (!models.every(model => entries.some(entry => entry?.id === model.id))) {
+			throw new Error(localize('localChatModels.missing', "llama-server did not list the selected models. Install a current build of llama.cpp."));
+		}
+		return { url: `${this.baseUrl}/v1/chat/completions`, apiKey: this.apiKey, ids: models.map(model => model.id), contextSizes };
+	}
+
+	private async request(path: string, signal: AbortSignal): Promise<unknown> {
+		const response = await fetch(`${this.baseUrl}${path}`, {
+			headers: { Authorization: `Bearer ${this.apiKey}` }, redirect: 'error', signal
+		});
+		if (!response.ok) {
+			await response.body?.cancel();
+			throw new Error(localize('localChatModels.statusError', "llama-server returned HTTP {0}.", response.status));
+		}
+		return response.json();
+	}
+
+	async getInferenceStatus(id: string, signal: AbortSignal): Promise<LocalChatInferenceStatus> {
+		const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+		return readLocalChatInferenceStatus(id, path => this.request(path, timeoutSignal), this.prefill);
+	}
+
+	private async waitForStartup(): Promise<void> {
+		for (let attempt = 0; attempt < 100 && !this._store.isDisposed; attempt++) {
+			const response = await fetch(`${this.baseUrl}/models`, { redirect: 'error', signal: AbortSignal.timeout(1000) }).catch(error => {
+				if (error.cause?.code !== 'ECONNREFUSED') {
+					throw error;
+				}
+				return undefined;
+			});
+			if (response) {
+				await response.body?.cancel();
+				if (response.status === 401) {
+					return;
+				}
+				if (response.status !== 503) {
+					throw new Error(localize('localChatModels.auth', "llama-server did not require authentication."));
+				}
+			}
+			await timeout(100);
+		}
+		throw new Error(localize('localChatModels.timeout', "llama-server did not start in time."));
+	}
+
+	override dispose(): void {
+		super.dispose();
+		if (this.child?.connected) {
+			this.child.disconnect();
+		}
+		// After a successful fork the supervisor owns cleanup, including on abrupt shutdown.
+		if (this.directory && !this.child?.pid) {
+			const directory = this.directory;
+			fs.unlink(join(directory, 'models.ini')).then(() => fs.rmdir(directory)).catch(error => this.log.warn(error));
+		}
+	}
+}
+
+export class LocalChatModelsService extends Disposable implements ILocalChatModelsService {
+	declare readonly _serviceBrand: undefined;
+	private readonly change = this._register(new Emitter<ILocalChatModelStatus>());
+	readonly onDidChangeStatus = this.change.event;
+	private readonly statuses = new Map<string, ILocalChatModelStatus>();
+	private readonly inferenceMonitors = this._register(new DisposableSet<DisposableStore>());
+	private readonly downloads = this._register(new DisposableMap<string, DisposableStore>());
+	private readonly transfers = new SequencerByKey<string>();
+	private readonly routerQueue = new Sequencer();
+	private readonly verified = new Set<string>();
+	private readonly staleLocks = new Set<string>();
+	private readonly downloader: ModelDownloader;
+	private readonly home: string;
+	private readonly router = this._register(new MutableDisposable<LocalChatRouter>());
+	private endpoint: ILocalChatEndpoint | undefined;
+	private contextSizes: Readonly<Record<string, number>> = {};
+
+	constructor(
+		@INativeEnvironmentService private readonly environment: INativeEnvironmentService,
+		@IConfigurationService private readonly configuration: IConfigurationService,
+		@IRequestService requestService: IRequestService,
+		@ILogService private readonly log: ILogService,
+	) {
+		super();
+		this.home = join(environment.userHome.fsPath, '.models');
+		this.downloader = new ModelDownloader({ http: new RequestServiceHttpClient(requestService), log, isAllowedUrl: isLocalChatModelUrl });
+		this._register(configuration.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration(LocalModelLlamaServerPathSettingId) && this.verified.size) {
+				this.stopRouter();
+				for (const id of this.verified) {
+					this.update({ id, phase: 'starting' });
+				}
+				this.refreshRouter();
+			}
+		}));
+	}
+
+	onDynamicInferenceStatus(id: string): Event<LocalChatInferenceStatus> {
+		const store = new DisposableStore();
+		this.inferenceMonitors.add(store);
+		const signal = abortOnDispose(store);
+		let previous: LocalChatInferenceStatus | undefined;
+		const scheduler = store.add(new RunOnceScheduler(async () => {
+			const router = this.router.value;
+			let status: LocalChatInferenceStatus = { phase: 'unavailable' };
+			if (router && this.endpoint?.ids.includes(id)) {
+				try {
+					status = await router.getInferenceStatus(id, signal);
+				} catch (error) {
+					if (!signal.aborted && previous?.phase !== 'unavailable') {
+						this.log.debug('[LocalChatModels] Could not read inference status', toErrorMessage(error));
+					}
+				}
+			}
+			if (store.isDisposed) {
+				return;
+			}
+			if (router === this.router.value && !equals(previous, status)) {
+				previous = status;
+				change.fire(status);
+			}
+			if (!store.isDisposed) {
+				const { phase } = status;
+				const active = phase === 'loading' || phase === 'prefilling' || phase === 'decoding' || phase === 'busy';
+				scheduler.schedule(active ? 300 : phase === 'unavailable' || phase === 'failed' ? 3000 : 1000);
+			}
+		}, 0));
+		const change = store.add(new Emitter<LocalChatInferenceStatus>({
+			onDidAddFirstListener: () => scheduler.schedule(),
+			onDidRemoveLastListener: () => this.inferenceMonitors.deleteAndDispose(store)
+		}));
+		return change.event;
+	}
+
+	async getInstalledModelIds(): Promise<readonly string[]> {
+		const installed: string[] = [];
+		for (const model of localChatModels) {
+			try {
+				const stats = await Promise.all(model.files.map(file => fs.stat(join(this.home, model.id, file.relativePath))));
+				if (stats.every((stat, index) => stat.isFile() && stat.size === model.files[index].sizeBytes)) {
+					installed.push(model.id);
+				}
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+					throw error;
+				}
+			}
+		}
+		return installed;
+	}
+
+	async configure(ids: readonly string[], contextSizes: Readonly<Record<string, number>>): Promise<readonly ILocalChatModelStatus[]> {
+		let refresh = false;
+		for (const model of localChatModels) {
+			if (ids.includes(model.id)) {
+				if (this.verified.has(model.id) && localChatContextSize(contextSizes[model.id]) !== localChatContextSize(this.contextSizes[model.id])) {
+					refresh = true;
+					this.update({ id: model.id, phase: 'starting' });
+				} else if (!this.downloads.has(model.id)) {
+					const store = new DisposableStore();
+					this.downloads.set(model.id, store);
+					this.update({ id: model.id, phase: 'downloading', percent: 0 });
+					this.transfers.queue(model.id, () => this.download(model, store));
+				}
+			} else if (this.downloads.has(model.id)) {
+				this.downloads.deleteAndDispose(model.id);
+				refresh = this.verified.delete(model.id) || refresh;
+				this.update({ id: model.id, phase: 'off' });
+			}
+		}
+		this.contextSizes = contextSizes;
+		if (refresh) {
+			if (this.endpoint) {
+				this.endpoint = { ...this.endpoint, ids: this.endpoint.ids.filter(id => this.verified.has(id)) };
+			}
+			await this.refreshRouter();
+		}
+		return [...this.statuses.values()];
+	}
+
+	async getEndpoint(): Promise<ILocalChatEndpoint | undefined> {
+		return this.endpoint;
+	}
+
+	private update(status: ILocalChatModelStatus): void {
+		const previous = this.statuses.get(status.id);
+		if (previous?.phase !== status.phase || previous.percent !== status.percent || previous.error !== status.error) {
+			this.statuses.set(status.id, status);
+			this.change.fire(status);
+		}
+	}
+
+	private async download(model: LocalChatModel, store: DisposableStore): Promise<void> {
+		if (store.isDisposed) {
+			return;
+		}
+		const dir = join(this.home, model.id);
+		try {
+			if (this.staleLocks.delete(model.id)) {
+				await this.downloader.clearStaleLock(dir);
+			}
+			if (store.isDisposed) {
+				return;
+			}
+			await this.downloader.download({
+				modelId: model.id, targetDir: dir, familyDir: dir, signal: abortOnDispose(store),
+				files: model.files.map(file => ({ ...file, url: `https://huggingface.co/${model.source}/${file.relativePath}` })),
+				onProgress: progress => {
+					if (!store.isDisposed && progress.phase !== 'placing') {
+						this.update({ id: model.id, phase: progress.phase, percent: Math.floor(100 * progress.completedBytes / progress.totalBytes) });
+					}
+				}
+			});
+			if (!store.isDisposed) {
+				this.verified.add(model.id);
+				this.update({ id: model.id, phase: 'starting' });
+				this.refreshRouter();
+			}
+		} catch (error) {
+			if (!store.isDisposed) {
+				this.log.error('[LocalChatModels] Download failed', error);
+				if (error instanceof LocalModelDownloadError && error.code === 'staleLock') {
+					this.staleLocks.add(model.id);
+				}
+				const reason = error instanceof LocalModelDownloadError ? error.code : toErrorMessage(error);
+				this.update({ id: model.id, phase: 'error', error: localize('localChatModels.downloadError', "Download failed ({0}). Turn off and on to retry.", reason) });
+			}
+		}
+	}
+
+	private refreshRouter(): Promise<void> {
+		return this.routerQueue.queue(async () => {
+			if (this._store.isDisposed || !this.verified.size) {
+				this.stopRouter();
+				return;
+			}
+			const router: LocalChatRouter = this.router.value ??= new LocalChatRouter(this.home, this.environment.tmpDir.fsPath, this.log, error => this.failRouter(router, error));
+			try {
+				const binary = await resolveServerPath(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId));
+				const models = localChatModels.filter(model => this.verified.has(model.id));
+				if (this.router.value !== router || !models.length) {
+					return;
+				}
+				const endpoint = await router.serve(binary, models, this.contextSizes);
+				if (this.router.value === router) {
+					this.endpoint = { ...endpoint, ids: endpoint.ids.filter(id => this.verified.has(id)) };
+					for (const { id } of models) {
+						if (this.verified.has(id)) {
+							this.update({ id, phase: 'available' });
+						}
+					}
+				}
+			} catch (error) {
+				this.failRouter(router, error);
+			}
+		});
+	}
+
+	private failRouter(router: LocalChatRouter, error: Error): void {
+		if (this.router.value === router) {
+			this.log.error('[LocalChatModels] Server failed', error);
+			this.stopRouter();
+			for (const id of this.verified) {
+				this.update({ id, phase: 'error', error: toErrorMessage(error) });
+			}
+		}
+	}
+
+	private stopRouter(): void {
+		this.endpoint = undefined;
+		this.router.clear();
+	}
+}

@@ -92,6 +92,7 @@ export class AgentHostByokLmHandler extends Disposable implements IAgentHostByok
 	}
 
 	async chat(request: IByokLmChatRequest, token: CancellationToken): Promise<IByokLmChatResult> {
+		CancellationToken.throwIfCanceled(token);
 		if (!this._chatEntitlementService.clientByokEnabled) {
 			return { output: [], error: 'BYOK models are disabled by policy.' };
 		}
@@ -131,6 +132,7 @@ export class AgentHostByokLmHandler extends Disposable implements IAgentHostByok
 			let usage: IByokLmChatResult['usage'];
 			const streaming = (async () => {
 				for await (const part of response.stream) {
+					CancellationToken.throwIfCanceled(token);
 					const parts = Array.isArray(part) ? part : [part];
 					for (const p of parts) {
 						if (p.type === 'text') {
@@ -172,8 +174,11 @@ export class AgentHostByokLmHandler extends Disposable implements IAgentHostByok
 			})();
 
 			await Promise.all([response.result, streaming]);
+			CancellationToken.throwIfCanceled(token);
 			return { output, responseId, usage };
 		} catch (err) {
+			// Providers may report an aborted HTTP stream as a network failure.
+			CancellationToken.throwIfCanceled(token);
 			const message = err instanceof Error ? err.message : String(err);
 			this._logService.warn(`[AgentHostByokLmHandler] chat request failed for ${request.vendor}/${request.modelId}: ${message}`);
 			return { output: [], error: message };

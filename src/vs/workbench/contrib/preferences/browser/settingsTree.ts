@@ -30,6 +30,7 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { IJSONSchema } from '../../../../base/common/jsonSchema.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, isDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { autorun } from '../../../../base/common/observable.js';
 import { isIOS } from '../../../../base/common/platform.js';
 import { escapeRegExpCharacters } from '../../../../base/common/strings.js';
 import { isDefined, isUndefinedOrNull } from '../../../../base/common/types.js';
@@ -64,7 +65,7 @@ import { IExtensionService } from '../../../services/extensions/common/extension
 import { ISetting, ISettingsGroup, SETTINGS_AUTHORITY, SettingValueType } from '../../../services/preferences/common/preferences.js';
 import { getInvalidTypeError } from '../../../services/preferences/common/preferencesValidation.js';
 import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
-import { LANGUAGE_SETTING_TAG, SETTINGS_EDITOR_COMMAND_SHOW_CONTEXT_MENU, compareTwoNullableNumbers } from '../common/preferences.js';
+import { LANGUAGE_SETTING_TAG, SETTINGS_EDITOR_COMMAND_SHOW_CONTEXT_MENU, compareTwoNullableNumbers, settingInstallations } from '../common/preferences.js';
 import { settingsNumberInputBackground, settingsNumberInputBorder, settingsNumberInputForeground, settingsSelectBackground, settingsSelectBorder, settingsSelectForeground, settingsSelectListBorder, settingsTextInputBackground, settingsTextInputBorder, settingsTextInputForeground } from '../common/settingsEditorColorRegistry.js';
 import { settingsMoreActionIcon } from './preferencesIcons.js';
 import { SettingsTarget } from './preferencesWidgets.js';
@@ -736,6 +737,7 @@ interface ISettingItemTemplate<T = any> extends IDisposableTemplate {
 
 interface ISettingBoolItemTemplate extends ISettingItemTemplate<boolean> {
 	checkbox: Toggle;
+	titleElement: HTMLElement;
 }
 
 interface ISettingExtensionToggleItemTemplate extends ISettingItemTemplate<undefined> {
@@ -2101,6 +2103,7 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 
 		const template: ISettingBoolItemTemplate = {
 			toDispose,
+			titleElement,
 			elementDisposables: toDispose.add(new DisposableStore()),
 
 			containerElement: container,
@@ -2144,7 +2147,7 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 				const targetElement: Element | null = e.target instanceof Element ? e.target : null;
 
 				// Toggle target checkbox
-				if (!targetElement || !targetElement.closest('a')) {
+				if (template.checkbox.enabled && !targetElement?.closest('a')) {
 					template.checkbox.checked = !template.checkbox.checked;
 					template.onChange!(template.checkbox.checked);
 				}
@@ -2152,6 +2155,38 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 			}));
 		}
 		template.checkbox.setTitle(dataElement.setting.key);
+		const installation = settingInstallations.get(dataElement.setting.key);
+		if (installation) {
+			const status = DOM.append(template.titleElement, $('span.setting-installation-status'));
+			template.elementDisposables.add(toDisposable(() => status.remove()));
+			const check = DOM.append(status, $('span.codicon.codicon-check', { 'aria-hidden': 'true' }));
+			const label = DOM.append(status, $('span'));
+			const description = renderAsPlaintext({ value: fixSettingLinks(dataElement.description, false) });
+			let previousHeight = 0;
+			template.elementDisposables.add(autorun(reader => {
+				const { text, ready, disabled } = installation.status.read(reader);
+				check.style.display = ready ? '' : 'none';
+				label.textContent = text;
+				template.checkbox.domNode.setAttribute('aria-label', localize('setting.installation', "{0}, {1}. {2}", installation.name, text, description));
+				const enabled = !disabled && !dataElement.hasPolicyValue && !dataElement.isAgentsReadOnly;
+				if (template.checkbox.enabled !== enabled) {
+					if (!enabled) {
+						template.checkbox.disable();
+					} else {
+						template.checkbox.enable();
+						if (!dataElement.tabbable) {
+							template.checkbox.domNode.tabIndex = -1;
+						}
+					}
+					template.descriptionElement.classList.toggle('disabled', !enabled);
+				}
+				const height = template.containerElement.clientHeight;
+				if (height && previousHeight && height !== previousHeight) {
+					this._onDidChangeSettingHeight.fire({ element: dataElement, height });
+				}
+				previousHeight = height;
+			}));
+		}
 		template.onChange = onChange;
 	}
 }
@@ -2657,6 +2692,10 @@ class SettingsTreeAccessibilityProvider implements IListAccessibilityProvider<Se
 		if (element instanceof SettingsTreeSettingElement) {
 			const ariaLabelSections: string[] = [];
 			ariaLabelSections.push(`${element.displayCategory} ${element.displayLabel}.`);
+			const installation = settingInstallations.get(element.setting.key);
+			if (installation) {
+				ariaLabelSections.push(installation.status.get().text);
+			}
 
 			if (element.isConfigured) {
 				const modifiedText = localize('settings.Modified', 'Modified.');

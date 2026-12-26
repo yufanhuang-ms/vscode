@@ -4,7 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type * as http from 'http';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
+import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../instantiation/common/instantiation.js';
 import { ILogService } from '../../../log/common/log.js';
 import type { IByokLmChatResult } from '../../common/agentHostByokLm.js';
@@ -344,10 +346,10 @@ export class ByokLmProxyService extends LoopbackProxyServer<ByokLmProxyState> im
 			return;
 		}
 
-		// Register the request so {@link LoopbackProxyServer} aborts it on
-		// teardown; a client-side disconnect also flips `clientGone` and aborts.
-		// Both surface through the shared `AbortController`, which we re-check
-		// after the async bridge hop before touching the response.
+		// Stop and proxy teardown must reach the provider even after the first SSE frame.
+		if (res.destroyed) {
+			return;
+		}
 		const entry: IProxyInFlight = { ac: new AbortController(), res, clientGone: false };
 		runtime.inFlight.add(entry);
 		const onClose = () => {
@@ -410,8 +412,9 @@ export class ByokLmProxyService extends LoopbackProxyServer<ByokLmProxyState> im
 			})
 			: undefined;
 
+		const lifetime = new DisposableStore();
 		try {
-			const result = await connection.chat(bridgeRequest);
+			const result = await connection.chat(bridgeRequest, CancellationToken.fromAbortSignal(entry.ac.signal, lifetime));
 			if (entry.ac.signal.aborted || res.writableEnded) {
 				return;
 			}
@@ -468,6 +471,7 @@ export class ByokLmProxyService extends LoopbackProxyServer<ByokLmProxyState> im
 				this._writeJsonError(res, 502, message, 'api_error');
 			}
 		} finally {
+			lifetime.dispose();
 			subscription?.dispose();
 			res.removeListener('close', onClose);
 			runtime.inFlight.delete(entry);

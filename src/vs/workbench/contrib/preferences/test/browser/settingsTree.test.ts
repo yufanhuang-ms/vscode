@@ -9,6 +9,7 @@ import { ToolBar } from '../../../../../base/browser/ui/toolbar/toolbar.js';
 import { IAction } from '../../../../../base/common/actions.js';
 import { Disposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { Event } from '../../../../../base/common/event.js';
+import { observableValue } from '../../../../../base/common/observable.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { ConfigurationTarget, IConfigurationOverrides, IConfigurationValue } from '../../../../../platform/configuration/common/configuration.js';
@@ -21,6 +22,7 @@ import { AgentSandboxSettingId } from '../../../../../platform/sandbox/common/se
 import { IUserDataSyncEnablementService } from '../../../../../platform/userDataSync/common/userDataSync.js';
 import { ISetting } from '../../../../services/preferences/common/preferences.js';
 import { SettingsTarget } from '../../browser/preferencesWidgets.js';
+import { settingInstallations } from '../../common/preferences.js';
 import { AbstractSettingRenderer, ISettingChangeEvent, SettingTreeRenderers } from '../../browser/settingsTree.js';
 import { SettingsTreeElement, SettingsTreeGroupElement, SettingsTreeModel, SettingsTreeSettingElement } from '../../browser/settingsTreeModels.js';
 import { ExperimentalSettingsService, IExperimentalSettingsService } from '../../../../services/configuration/common/experimentalSettings.js';
@@ -409,6 +411,44 @@ suite('SettingsTree renderer', () => {
 			});
 		});
 	}
+
+	test('installation status updates in place independently of the setting checkbox', () => {
+		const key = 'test.installation';
+		const status = observableValue('status', { text: 'Downloading 42%', ready: false });
+		settingInstallations.set(key, { name: 'Example Model', status });
+		store.add(toDisposable(() => settingInstallations.delete(key)));
+		const configuration = new class extends TestConfigurationService {
+			isSettingAppliedForAllProfiles(): boolean { return false; }
+		}({ [key]: true, [APPLY_ALL_PROFILES_SETTING]: [] });
+		store.add(configuration.onDidChangeConfigurationEmitter);
+		const instantiationService = workbenchInstantiationService({ configurationService: () => configuration }, store);
+		instantiationService.stub(IExperimentalSettingsService, store.add(new ExperimentalSettingsService()));
+		instantiationService.stub(IManagedSettingsPresentationService, store.add(instantiationService.createInstance(ManagedSettingsPresentationService)));
+		instantiationService.stub(IUserDataSyncEnablementService, { isEnabled: () => false });
+		const model = store.add(instantiationService.createInstance(SettingsTreeModel, { settingsTarget: ConfigurationTarget.USER_LOCAL }, true));
+		model.update({ id: 'test', label: 'Test', settings: [new class extends mock<ISetting>() {
+			override key = key;
+			override type = 'boolean';
+			override description = ['Install model'];
+			override scope = ConfigurationScope.APPLICATION;
+		}()] });
+		const renderer = store.add(instantiationService.createInstance(SettingTreeRenderers)).allRenderers.find(renderer => renderer.templateId === 'settings.bool.template')!;
+		const container = document.createElement('div');
+		const template = renderer.renderTemplate(container);
+		store.add(toDisposable(() => renderer.disposeTemplate(template)));
+		renderer.renderElement(new class extends mock<ITreeNode<SettingsTreeElement, never>>() { override element = model.getElementsByName(key)![0]; }(), 0, template);
+		const read = () => ({
+			check: container.querySelector<HTMLElement>('.setting-installation-status .codicon-check')!.style.display !== 'none',
+			accessible: container.querySelector('[role="checkbox"]')!.getAttribute('aria-label'),
+			label: container.querySelector('.setting-installation-status')!.textContent,
+		});
+		const downloading = read();
+		status.set({ text: 'Ready', ready: true }, undefined);
+		assert.deepStrictEqual([downloading, read()], [
+			{ check: false, accessible: 'Example Model, Downloading 42%. Install model', label: 'Downloading 42%' },
+			{ check: true, accessible: 'Example Model, Ready. Install model', label: 'Ready' }
+		]);
+	});
 
 	test('disposes the setting toolbar with its template', () => {
 		const renderer = new TestSettingRenderer();

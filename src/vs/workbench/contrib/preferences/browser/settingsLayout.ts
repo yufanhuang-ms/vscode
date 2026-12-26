@@ -220,6 +220,11 @@ export const tocData: ITOCEntry<string> = {
 					]
 				},
 				{
+					id: 'chat/localModels',
+					label: localize('chatLocalModels', "Local Models"),
+					settings: ['chat.localModels.*']
+				},
+				{
 					id: 'chat/sessions',
 					label: localize('chatSessions', "Sessions"),
 					settings: [

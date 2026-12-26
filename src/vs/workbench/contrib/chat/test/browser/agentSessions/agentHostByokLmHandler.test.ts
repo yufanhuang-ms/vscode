@@ -5,7 +5,8 @@
 
 import assert from 'assert';
 import { VSBuffer } from '../../../../../../base/common/buffer.js';
-import { CancellationToken } from '../../../../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
+import { isCancellationError } from '../../../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { mock } from '../../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
@@ -703,6 +704,27 @@ suite('AgentHostByokLmHandler', () => {
 
 		assert.deepStrictEqual(result.output, []);
 		assert.ok(result.error?.includes('acme/missing'), `expected error to name the model: ${result.error}`);
+	});
+
+	test('Stop discards late deltas and treats provider network aborts as cancellation', async () => {
+		const deltas: IByokLmStreamDelta[] = [];
+		for (const abort of [true, false]) {
+			const source = store.add(new CancellationTokenSource());
+			const service = new TestLanguageModelsService(
+				new Map([['id', byokModel('acme', 'claude')]]),
+				() => {
+					source.cancel();
+					if (abort) {
+						throw new Error('network request aborted');
+					}
+					return responseOf([{ type: 'text', value: 'late' }]);
+				},
+			);
+			const handler = createHandler(service);
+			store.add(handler.onDidDelta(delta => deltas.push(delta)));
+			await assert.rejects(handler.chat({ vendor: 'acme', modelId: 'claude', requestId: 'req', input: [] }, source.token), isCancellationError);
+		}
+		assert.deepStrictEqual(deltas, []);
 	});
 
 	test('returns an error result when the LM request throws', async () => {

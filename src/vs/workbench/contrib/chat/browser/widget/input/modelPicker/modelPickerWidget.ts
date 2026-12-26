@@ -16,7 +16,7 @@ import { Emitter, Event } from '../../../../../../../base/common/event.js';
 import { KeyCode } from '../../../../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../../../../base/common/lifecycle.js';
 import { disposableTimeout } from '../../../../../../../base/common/async.js';
-import { autorun, IObservable } from '../../../../../../../base/common/observable.js';
+import { autorun, derived, IObservable, runOnChange } from '../../../../../../../base/common/observable.js';
 import { URI } from '../../../../../../../base/common/uri.js';
 import { localize } from '../../../../../../../nls.js';
 import { IAgentConnection } from '../../../../../../../platform/agentHost/common/agentService.js';
@@ -36,6 +36,7 @@ import { IAgentHostModelRouterStatusService } from '../../../agentSessions/agent
 import { IAgentHostModelSourceStatusService } from '../../../agentSessions/agentHost/agentHostModelSourceStatusService.js';
 import { ChatConfiguration, MANAGE_CHAT_COMMAND_ID, MODEL_ROUTERS_EDITOR_ID } from '../../../../common/constants.js';
 import { getLanguageModelDisplayNameWithSubscriptionSource } from '../../../../common/languageModelSourcePresentation.js';
+import { localChatInferenceLabels, localChatModelId } from '../../../../common/localChatModelsConfiguration.js';
 import { ChatEntitlement, IChatEntitlementService } from '../../../../../../services/chat/common/chatEntitlementService.js';
 import { IModelPickerDelegate } from './modelPickerActionItem.js';
 import { CHAT_SETUP_ACTION_ID } from '../../../actions/chatActions.js';
@@ -148,6 +149,14 @@ export class ModelPickerWidget extends Disposable {
 	private _badgeIcon: HTMLElement | undefined;
 	private _nameButton: HTMLElement | undefined;
 	private _configButton: HTMLElement | undefined;
+	private readonly _inferenceLabel = derived(this, reader => {
+		const model = this._delegate.currentModel.read(reader);
+		const id = model && localChatModelId(model.metadata.byokModelIdentifier ?? model.identifier);
+		if (!id || this._compact?.read(reader) || this._minimal?.read(reader) || this._delegate.comparison?.summary.read(reader) || this._delegate.isSessionLoading?.read(reader)) {
+			return undefined;
+		}
+		return localChatInferenceLabels.read(reader)?.get(id)?.read(reader);
+	});
 	private _minimumWidth = MODEL_PICKER_MINIMUM_NAME_WIDTH;
 	private readonly _languageModelPicker = this._register(new MutableDisposable<LanguageModelPicker>());
 	private readonly _languageModelPickerHideListener = this._register(new MutableDisposable());
@@ -528,6 +537,7 @@ export class ModelPickerWidget extends Disposable {
 		this._configButton = secondaryButton;
 		this._configButton.classList.add('model-picker-section', 'model-picker-config', 'model-picker-config-summary');
 		this._configButton.style.display = 'none';
+		this._register(runOnChange(this._inferenceLabel, () => this._renderLabel()));
 
 		this._badgeIcon = dom.$('span.model-picker-badge');
 		this._updateBadge();
@@ -1020,7 +1030,7 @@ export class ModelPickerWidget extends Disposable {
 			const localModelReadout = selectedModel && isLocalModelDirectRow(selectedModel)
 				? this._getLocalModels()?.getPresentation()?.getDirectModel(selectedModel, configurationAccess)?.readout
 				: undefined;
-			renderModelConfigurationButton(this._configButton, shownModel, configurationAccess, singleButton || !!comparisonSummary || minimal || compact || noModelsAvailable || pendingAutoModel, routingTier?.label, localModelReadout);
+			renderModelConfigurationButton(this._configButton, shownModel, configurationAccess, singleButton || !!comparisonSummary || minimal || compact || noModelsAvailable || pendingAutoModel, routingTier?.label, localModelReadout, this._inferenceLabel.get());
 		}
 		const configVisible = !!this._configButton && this._configButton.style.display !== 'none';
 		this._domNode.classList.toggle('has-config', configVisible);

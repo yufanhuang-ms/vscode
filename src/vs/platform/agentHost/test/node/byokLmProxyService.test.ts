@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { DeferredPromise } from '../../../../base/common/async.js';
+import { DeferredPromise, raceTimeout } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { NullLogService } from '../../../log/common/log.js';
@@ -937,6 +937,47 @@ suite('ByokLmProxyService', () => {
 			},
 		);
 	});
+
+	for (const streaming of [false, true]) {
+		test(`client disconnect cancels the provider ${streaming ? 'after a streamed delta' : 'before the first delta'}`, async () => {
+			const deltas = store.add(new Emitter<IByokLmStreamDelta>());
+			const started = new DeferredPromise<void>();
+			const cancelled = new DeferredPromise<boolean>();
+			const connection = servingConnection(async (request, token) => {
+				const listener = token.onCancellationRequested(() => cancelled.complete(true));
+				try {
+					if (streaming) {
+						deltas.fire({ requestId: request.requestId!, kind: 'text', delta: 'first' });
+					}
+					started.complete();
+					await cancelled.p;
+					return { output: [] };
+				} finally {
+					listener.dispose();
+				}
+			});
+			await withConnection({ ...connection, onDidDelta: deltas.event }, async handle => {
+				const controller = new AbortController();
+				const response = fetch(responsesUrl(handle, 'acme'), {
+					method: 'POST', headers: authHeaders(handle), signal: controller.signal,
+					body: JSON.stringify({ model: 'm', input: 'hi', stream: true }),
+				});
+				try {
+					await started.p;
+					if (streaming) {
+						await readUntil((await response).body!.getReader(), text => text.includes('response.output_text.delta'));
+					}
+					controller.abort();
+					if (!streaming) {
+						await assert.rejects(response, { name: 'AbortError' });
+					}
+					assert.strictEqual(await raceTimeout(cancelled.p, 3000), true, 'provider did not receive cancellation');
+				} finally {
+					cancelled.complete(false);
+				}
+			});
+		});
+	}
 
 	test('writes SSE frames for each delta while the bridge call is still running', async () => {
 		const models = store.add(new Emitter<IByokLmModelInfo[]>({ onDidAddFirstListener: () => models.fire([]) }));

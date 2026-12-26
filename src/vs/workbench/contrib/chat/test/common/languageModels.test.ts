@@ -1939,10 +1939,10 @@ suite('LanguageModels - Per-Model Configuration with multiple same-vendor groups
 	}
 
 	setup(async function () {
-		// Two groups sharing the same `vendor`, each defining a different model.
 		providerGroups = [
 			{ vendor: 'customendpoint', name: 'DeepSeek' },
-			{ vendor: 'customendpoint', name: 'MyCustom' }
+			{ vendor: 'customendpoint', name: 'MyCustom' },
+			{ vendor: 'customendpoint', name: 'VS Code Local Models', apiKey: '${input:chat.lm.secret.vscodeLocalModels}' }
 		];
 		updateCalls = [];
 		addCalls = [];
@@ -2004,6 +2004,9 @@ suite('LanguageModels - Per-Model Configuration with multiple same-vendor groups
 				if (options.group === 'MyCustom') {
 					return [makeModel('MyCustom', 'gpt-5.5')];
 				}
+				if (options.group === 'VS Code Local Models') {
+					return [makeModel(options.group, 'inkling-2-mini'), makeModel(options.group, 'muse-glimmer-1.5-30b')];
+				}
 				return [];
 			},
 			sendChatRequest: async () => { throw new Error(); },
@@ -2030,6 +2033,46 @@ suite('LanguageModels - Per-Model Configuration with multiple same-vendor groups
 
 		const deepSeek = providerGroups.find(g => g.name === 'DeepSeek');
 		assert.strictEqual(deepSeek?.settings, undefined, 'the DeepSeek group must be left untouched');
+	});
+
+	test('local model context follows the picker alias, stays per model and resets to 32K', async () => {
+		const vendor = 'agent-host-copilotcli';
+		const original = 'customendpoint/VS Code Local Models/inkling-2-mini';
+		const alias = `${vendor}:${original}`;
+		languageModelsService.deltaLanguageModelChatProviderDescriptors([
+			{ vendor, displayName: 'Copilot', configuration: undefined, managementCommand: undefined, when: undefined }
+		], []);
+		disposables.add(languageModelsService.registerLanguageModelProvider(vendor, {
+			onDidChange: Event.None,
+			provideLanguageModelChatInfo: async () => [{
+				identifier: alias,
+				metadata: {
+					...makeModel('VS Code Local Models', 'inkling-2-mini').metadata,
+					vendor, id: original, byokModelIdentifier: original,
+					configurationSchema: { properties: { thinkingLevel: { type: 'string', group: 'navigation', default: 'high' } } }
+				}
+			}],
+			sendChatRequest: async () => { throw new Error(); },
+			provideTokenCount: async () => { throw new Error(); }
+		}));
+		await languageModelsService.selectLanguageModels({});
+		await languageModelsService.setModelConfiguration(alias, { contextSize: 131072 });
+		const selected = languageModelsService.getModelConfiguration(alias);
+		await languageModelsService.setModelConfiguration(alias, { contextSize: 32768 });
+		assert.deepStrictEqual({
+			choices: languageModelsService.lookupLanguageModel(alias)?.configurationSchema?.properties?.contextSize.enum,
+			selected,
+			writes: updateCalls.map(({ to }) => [to.name, to.settings]),
+			reset: languageModelsService.getModelConfiguration(alias),
+			sibling: languageModelsService.getModelConfiguration('customendpoint/VS Code Local Models/muse-glimmer-1.5-30b')?.contextSize,
+			unrelated: languageModelsService.getModelConfiguration('customendpoint/MyCustom/gpt-5.5')?.contextSize,
+		}, {
+			choices: [32768, 65536, 131072, 262144],
+			selected: { thinkingLevel: 'high', contextSize: 131072 },
+			writes: [['VS Code Local Models', { 'inkling-2-mini': { contextSize: 131072 } }], ['VS Code Local Models', undefined]],
+			reset: { thinkingLevel: 'high', contextSize: 32768 },
+			sibling: 32768, unrelated: undefined,
+		});
 	});
 });
 

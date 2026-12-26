@@ -48,6 +48,7 @@ import { IUserDataProfileService } from '../../../services/userDataProfile/commo
 import { ChatContextKeys } from './actions/chatContextKeys.js';
 import { ChatAgentLocation } from './constants.js';
 import { ILanguageModelsProviderGroup, ILanguageModelsConfigurationService } from './languageModelsConfiguration.js';
+import { isLocalChatGroup, localChatModelId, withLocalChatContext } from './localChatModelsConfiguration.js';
 
 /**
  * Vendor id used for the built-in GitHub Copilot language model provider. Treated as the default
@@ -1628,13 +1629,16 @@ export class LanguageModelsService implements ILanguageModelsService {
 			this._modelsGroups.set(vendorId, languageModelsGroups);
 			const oldModels = this._clearModelCache(vendorId);
 			let hasChanges = !wasResolved;
+			const localGroup = groups.find(isLocalChatGroup);
 			for (const model of allModels) {
 				if (this._modelCache.has(model.identifier)) {
 					this._logService.warn(`[LM] Model ${model.identifier} is already registered. Skipping.`);
 					continue;
 				}
-				this._modelCache.set(model.identifier, model.metadata);
-				hasChanges = hasChanges || !equals(oldModels.get(model.identifier), model.metadata);
+				const localId = localGroup && localChatModelId(model.metadata.byokModelIdentifier ?? model.identifier);
+				const metadata = localId ? withLocalChatContext(model.metadata) : model.metadata;
+				this._modelCache.set(model.identifier, metadata);
+				hasChanges = hasChanges || !equals(oldModels.get(model.identifier), metadata);
 				oldModels.delete(model.identifier);
 			}
 			this._logService.trace(`[LM] Resolved language models for vendor ${vendorId}`, allModels);
@@ -1816,8 +1820,20 @@ export class LanguageModelsService implements ILanguageModelsService {
 		});
 	}
 
+	private _getModelPreferences(modelId: string, metadata: ILanguageModelChatMetadata | undefined): IStringDictionary<unknown> | undefined {
+		const preferences = this._modelConfigurations.get(modelId);
+		const original = metadata?.byokModelIdentifier;
+		if (original && localChatModelId(original) && this._languageModelsConfigurationService.getLanguageModelsProviderGroups().some(isLocalChatGroup)) {
+			const contextSize = this._modelConfigurations.get(original)?.contextSize;
+			if (contextSize !== undefined) {
+				return { ...preferences, contextSize };
+			}
+		}
+		return preferences;
+	}
+
 	private _resolveModelConfigurationWithDefaults(modelId: string, metadata: ILanguageModelChatMetadata | undefined): IStringDictionary<unknown> | undefined {
-		const userConfig = this._modelConfigurations.get(modelId);
+		const userConfig = this._getModelPreferences(modelId, metadata);
 		const schema = metadata?.configurationSchema;
 
 		if (!schema?.properties && !userConfig) {
@@ -1860,11 +1876,11 @@ export class LanguageModelsService implements ILanguageModelsService {
 	}
 
 	getModelConfiguration(modelId: string, includeDefaults = true): IStringDictionary<unknown> | undefined {
+		const metadata = this._modelCache.get(modelId);
 		if (!includeDefaults) {
-			const configuration = this._modelConfigurations.get(modelId);
+			const configuration = this._getModelPreferences(modelId, metadata);
 			return configuration ? { ...configuration } : undefined;
 		}
-		const metadata = this._modelCache.get(modelId);
 		return this._resolveModelConfigurationWithDefaults(modelId, metadata);
 	}
 
@@ -1876,6 +1892,15 @@ export class LanguageModelsService implements ILanguageModelsService {
 
 		// Find the group from the configuration service (source of truth)
 		const allGroups = this._languageModelsConfigurationService.getLanguageModelsProviderGroups();
+		const original = metadata.byokModelIdentifier;
+		if (original && original !== modelId && Object.hasOwn(values, 'contextSize') && localChatModelId(original) && allGroups.some(isLocalChatGroup)) {
+			const { contextSize, ...rest } = values;
+			await this.setModelConfiguration(original, { contextSize });
+			if (!Object.keys(rest).length) {
+				return;
+			}
+			values = rest;
+		}
 		const isGrouplessModel = this._modelsGroups.get(metadata.vendor)?.some(g => !g.group && g.modelIdentifiers.includes(modelId));
 		const configurationOnlyGroups = isGrouplessModel && !this._vendors.get(metadata.vendor)?.configuration
 			? allGroups.filter(g => g.vendor === metadata.vendor && g.settings?.[metadata.id] !== undefined)
@@ -1964,7 +1989,7 @@ export class LanguageModelsService implements ILanguageModelsService {
 
 	getModelConfigurationActions(modelId: string): IAction[] {
 		const metadata = this._modelCache.get(modelId);
-		const currentConfig = this._modelConfigurations.get(modelId) ?? {};
+		const currentConfig = this._getModelPreferences(modelId, metadata) ?? {};
 		return createModelConfigurationActions(
 			metadata?.configurationSchema,
 			currentConfig,

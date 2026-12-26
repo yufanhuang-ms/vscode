@@ -6,6 +6,7 @@
 import { raceTimeout } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { IStringDictionary } from '../../../../base/common/collections.js';
+import { IObservable } from '../../../../base/common/observable.js';
 import { IExtensionRecommendations } from '../../../../base/common/product.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
@@ -14,6 +15,9 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IChatEntitlementService } from '../../../services/chat/common/chatEntitlementService.js';
 import { ISearchResult, ISettingsEditorModel } from '../../../services/preferences/common/preferences.js';
+
+/** Live installation status for settings whose checkbox requests a download rather than indicating readiness. */
+export const settingInstallations = new Map<string, { readonly name: string; readonly status: IObservable<{ text: string; ready: boolean; disabled?: boolean }> }>();
 
 export interface IWorkbenchSettingsConfiguration {
 	workbench: {

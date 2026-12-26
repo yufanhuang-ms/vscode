@@ -412,6 +412,8 @@ export interface ILocalModelDownloadResult {
 export interface IModelDownloaderOptions {
 	readonly http: ILocalModelHttpClient;
 	readonly log: ILogService;
+	/** Restrict every request, including redirects, to the download source's own origins. Defaults to Azure ML. */
+	readonly isAllowedUrl?: (url: string) => boolean;
 	readonly telemetry?: Pick<ITelemetryService, 'publicLog2'>;
 	readonly now?: () => number;
 	/** Delay between rename retries (tests shorten it). */
@@ -602,7 +604,7 @@ export class ModelDownloader {
 			if (!isSafeModelFileName(file.relativePath) || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0) {
 				throw new LocalModelDownloadError('integrity', 'Invalid file spec');
 			}
-			if (!isAllowedDownloadUrl(file.url)) {
+			if (!(this._options.isAllowedUrl ?? isAllowedDownloadUrl)(file.url)) {
 				throw new LocalModelDownloadError('urlPolicy');
 			}
 		}
@@ -768,7 +770,7 @@ export class ModelDownloader {
 	private async _get(url: string, range: { readonly range: string; readonly ifMatch: string | undefined } | undefined, signal: AbortSignal): Promise<ILocalModelHttpResponse> {
 		let current = url;
 		for (let hop = 0; hop <= DOWNLOAD_MAX_REDIRECTS; hop++) {
-			if (!isAllowedDownloadUrl(current)) {
+			if (!(this._options.isAllowedUrl ?? isAllowedDownloadUrl)(current)) {
 				throw new LocalModelDownloadError('urlPolicy', `Blocked download host ${hostForLog(current)}`);
 			}
 			const headers: Record<string, string> = { ...BLOB_REQUEST_HEADERS };

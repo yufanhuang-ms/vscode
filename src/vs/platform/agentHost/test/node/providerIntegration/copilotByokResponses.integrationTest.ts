@@ -43,14 +43,14 @@ suite('Agent Host Provider Integration - Copilot BYOK Responses', function () {
 		const deltas = store.add(new Emitter<IByokLmStreamDelta>());
 		const registry = new ByokLmBridgeRegistry();
 		const registration = registry.register('client', {
-			chat: async request => {
+			chat: async (request, token) => {
 				if (request.requestId !== undefined) {
 					for (const delta of streamDeltas?.() ?? []) {
 						deltas.fire({ ...delta, requestId: request.requestId });
 						await new Promise(resolve => setTimeout(resolve, 1));
 					}
 				}
-				return chat(request);
+				return chat(request, token);
 			},
 			onDidChangeModels: models.event,
 			onDidDelta: deltas.event,

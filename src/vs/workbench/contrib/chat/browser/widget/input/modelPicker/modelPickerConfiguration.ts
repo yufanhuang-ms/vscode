@@ -24,6 +24,7 @@ export function renderModelConfigurationButton(
 	hidden: boolean,
 	tierLabel?: string,
 	localModelReadout?: ILocalModelConfigSummary,
+	inferenceLabel?: string,
 ): void {
 	if (!hidden && model && localModelReadout) {
 		dom.reset(button, dom.$('span.chat-input-picker-label', undefined, localModelReadout.label));
@@ -39,8 +40,11 @@ export function renderModelConfigurationButton(
 	}
 
 	const label = summary ?? localize('chat.modelPicker.configureLabel', "Configure");
-	dom.reset(button, dom.$('span.chat-input-picker-label', undefined, label));
+	const text = inferenceLabel ? localize('chat.modelPicker.inferenceLabel', "{0} \u00b7 {1}", label, inferenceLabel) : label;
+	dom.reset(button, dom.$('span.chat-input-picker-label', undefined, text));
 	button.style.display = '';
 	const description = (tierLabel ? undefined : getModelConfigDescription(model, configurationAccess)) ?? label;
-	button.ariaLabel = localize('chat.modelPicker.detailsAriaLabel', "{0} details, {1}", model.metadata.name, description);
+	button.ariaLabel = inferenceLabel
+		? localize('chat.modelPicker.inferenceAriaLabel', "{0} details, {1}, llama.cpp status: {2}", model.metadata.name, description, inferenceLabel)
+		: localize('chat.modelPicker.detailsAriaLabel', "{0} details, {1}", model.metadata.name, description);
 }
