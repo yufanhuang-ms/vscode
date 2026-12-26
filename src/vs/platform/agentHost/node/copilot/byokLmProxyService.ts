@@ -8,8 +8,10 @@ import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../instantiation/common/instantiation.js';
+import { localChatModelId } from '../../../localChatModels/common/localChatModels.js';
 import { ILogService } from '../../../log/common/log.js';
 import type { IByokLmChatResult } from '../../common/agentHostByokLm.js';
+import { SessionServerToolName } from '../../common/serverToolNames.js';
 import { IByokLmBridgeRegistry } from '../byokLmBridgeRegistry.js';
 import { parseProxyBearer } from '../claude/claudeProxyAuth.js';
 import {
@@ -19,6 +21,7 @@ import {
 	LoopbackProxyServer,
 	readProxyRequestBody,
 } from '../shared/loopbackProxyServer.js';
+import { explicitRenameChatTool } from '../shared/sessionServerTools.js';
 import {
 	BYOK_MAX_TOOLS,
 	bridgeResultToResponsesBody,
@@ -329,6 +332,18 @@ export class ByokLmProxyService extends LoopbackProxyServer<ByokLmProxyState> im
 			modelOptions: { ...bridgeRequest.modelOptions, _conversationId: sessionId, _enableThinking: true },
 			...(streamingRequest ? { requestId: nextRequestId() } : {}),
 		};
+
+		// The SDK's tool inventory is session-wide, but the model can change on every turn.
+		// Match the title contribution's opt-out without disabling user-requested renames.
+		if (bridgeRequest.tools && localChatModelId(`${vendor}/${bridgeRequest.modelId}`)) {
+			bridgeRequest.tools = bridgeRequest.tools.map(tool => {
+				if (tool.type !== 'function' || tool.name !== SessionServerToolName.RenameChat) {
+					return tool;
+				}
+				const { description, inputSchema } = explicitRenameChatTool();
+				return { ...tool, description, parametersSchema: inputSchema };
+			});
+		}
 
 		const capped = capBridgeTools(bridgeRequest);
 		if (capped.droppedToolNames.length > 0) {

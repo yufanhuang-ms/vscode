@@ -5,6 +5,7 @@
 
 import { Disposable } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
+import { localChatModelId } from '../../../../localChatModels/common/localChatModels.js';
 import { ILogService } from '../../../../log/common/log.js';
 import { type IAgentHostChatContribution, type IAgentHostChatContributionContext, type IHydrationContext, type IAppliedClientAction, type IOutgoingTurn, type IRestoredChat, type ISendContribution, type ITurnEnd } from '../../../common/agentHostChatContributionsService.js';
 import { ISessionDataService } from '../../../common/sessionDataService.js';
@@ -46,6 +47,11 @@ export class SessionTitleContribution extends Disposable implements IAgentHostCh
 
 	async onOutgoingTurn(turn: IOutgoingTurn): Promise<ISendContribution | undefined> {
 		this._turnTracker.setTitleGenerationStrategy(turn.chat, turn.turnId, this._titleController.getAutomaticTitleGenerationStrategy(turn.session));
+		// Local models can answer before calling rename_chat, then answer again on the
+		// tool continuation. Keep the host's first-message title instead.
+		if (turn.message.model && localChatModelId(turn.message.model.id)) {
+			return undefined;
+		}
 		const instruction = await this._titleController.prepareInstructionForAgent(turn.session, turn.chat);
 		return instruction ? { instructions: [instruction] } : undefined;
 	}

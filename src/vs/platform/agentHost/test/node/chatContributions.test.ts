@@ -3032,6 +3032,18 @@ suite('AgentHostChatContributions', () => {
 		}), [undefined, undefined]);
 	});
 
+	test('managed local models skip foreground title naming without affecting other turns in the chat', async () => {
+		const { service, session } = createBuiltInContributions(disposables, undefined, true);
+		const chat = buildDefaultChatUri(session);
+		const results = [];
+		for (const id of ['customendpoint/VS Code Local Models/muse-glimmer-1.5-30b', 'customendpoint/Other/inkling-2-mini', 'customendpoint/VS Code Local Models/inkling-2-mini']) {
+			const message = { text: 'who are you?', origin: { kind: MessageKind.User }, model: { id } };
+			const { instructions } = await service.outgoingTurn({ session, chat, message, turnId: id });
+			results.push([instructions?.some(instruction => instruction.includes('<terminal_chat>')), instructions?.includes('rename instruction')]);
+		}
+		assert.deepStrictEqual(results, [[true, false], [true, true], [true, false]]);
+	});
+
 	test('places the workspace snapshot between the Markdown plan and chat surface instructions on a Copilot first turn', async () => {
 		const workspace = URI.file('/workspace');
 		const contributions = createBuiltInContributions(disposables, undefined, true, undefined, undefined, undefined, workspace);

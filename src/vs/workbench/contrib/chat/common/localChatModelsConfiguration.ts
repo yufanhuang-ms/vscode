@@ -10,7 +10,7 @@ import { IObservable, observableValue } from '../../../../base/common/observable
 import { localize } from '../../../../nls.js';
 import { resolveModelTokenLimits } from '../../../../platform/agentHost/common/byokModelTokenLimits.js';
 import { ByteSize } from '../../../../platform/files/common/files.js';
-import { ILocalChatDeviceInfo, ILocalChatEndpoint, localChatContextSize, localChatContextSizes, LocalChatModel, localChatModels, variantDownloadBytes } from '../../../../platform/localChatModels/common/localChatModels.js';
+import { ILocalChatDeviceInfo, ILocalChatEndpoint, localChatContextSize, localChatContextSizes, LocalChatModel, localChatModelGroup as name, localChatModels, localChatModelVendor as vendor, variantDownloadBytes } from '../../../../platform/localChatModels/common/localChatModels.js';
 import type { IChatSentiment } from '../../../services/chat/common/chatEntitlementService.js';
 import type { ISettingInstallationVariants } from '../../preferences/common/preferences.js';
 import type { ILanguageModelChatMetadata, ILanguageModelConfigurationSchema } from './languageModels.js';
@@ -18,8 +18,6 @@ import type { ILanguageModelsProviderGroup } from './languageModelsConfiguration
 
 export const localChatSecretKey = 'chat.lm.secret.vscodeLocalModels';
 const apiKey = `\${input:${localChatSecretKey}}`;
-const name = 'VS Code Local Models';
-const vendor = 'customendpoint';
 
 /** Desktop supplies a lazy status stream for each managed model. */
 export const localChatInferenceLabels = observableValue<ReadonlyMap<string, IObservable<string | undefined>> | undefined>('localChatInferenceLabels', undefined);
@@ -50,16 +48,6 @@ export function getLocalChatVariantOptions(model: LocalChatModel, selected: numb
 
 export function isLocalChatGroup(group: ILanguageModelsProviderGroup): boolean {
 	return group.name === name && group.vendor === vendor && group.apiKey === apiKey;
-}
-
-/** The original custom endpoint and its agent-host copy share a single llama.cpp preset. */
-export function localChatModelId(identifier: string): string | undefined {
-	const prefix = `${vendor}/${name}/`;
-	if (identifier.startsWith(prefix)) {
-		const id = identifier.slice(prefix.length);
-		return localChatModels.find(model => model.id === id)?.id;
-	}
-	return undefined;
 }
 
 export function withLocalChatContext(metadata: ILanguageModelChatMetadata): ILanguageModelChatMetadata {

@@ -96,6 +96,19 @@ export const localChatModels = [
 
 export type LocalChatModel = typeof localChatModels[number];
 
+export const localChatModelVendor = 'customendpoint';
+export const localChatModelGroup = 'VS Code Local Models';
+
+/** The workbench endpoint and the agent host use the same provider-qualified selection ID. */
+export function localChatModelId(identifier: string): string | undefined {
+	const prefix = `${localChatModelVendor}/${localChatModelGroup}/`;
+	if (identifier.startsWith(prefix)) {
+		const id = identifier.slice(prefix.length);
+		return localChatModels.find(model => model.id === id)?.id;
+	}
+	return undefined;
+}
+
 export interface ILocalChatDeviceInfo {
 	readonly totalBytes: number;
 	readonly availableBytes: number;

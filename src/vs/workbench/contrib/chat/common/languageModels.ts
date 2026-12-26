@@ -31,6 +31,7 @@ import { parseProviderQualifiedModelId } from '../../../../platform/agentHost/co
 import { ContextKeyExpr, ContextKeyExpression, IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+import { localChatModelId } from '../../../../platform/localChatModels/common/localChatModels.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { INotificationService, NeverShowAgainScope } from '../../../../platform/notification/common/notification.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
@@ -48,7 +49,7 @@ import { IUserDataProfileService } from '../../../services/userDataProfile/commo
 import { ChatContextKeys } from './actions/chatContextKeys.js';
 import { ChatAgentLocation } from './constants.js';
 import { ILanguageModelsProviderGroup, ILanguageModelsConfigurationService } from './languageModelsConfiguration.js';
-import { isLocalChatGroup, localChatModelId, withLocalChatContext } from './localChatModelsConfiguration.js';
+import { isLocalChatGroup, withLocalChatContext } from './localChatModelsConfiguration.js';
 
 /**
  * Vendor id used for the built-in GitHub Copilot language model provider. Treated as the default

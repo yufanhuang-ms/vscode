@@ -24,6 +24,7 @@ import { LocalModelEnabledSettingId } from '../../../../../../../platform/agentH
 import { ModelRouterEnabledSettingId } from '../../../../../../../platform/agentHost/common/modelRouterConfig.js';
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
+import { localChatModelId } from '../../../../../../../platform/localChatModels/common/localChatModels.js';
 import { IOpenerService } from '../../../../../../../platform/opener/common/opener.js';
 import { getManagedSupportUrl, IManagedSettingsService } from '../../../../../../../platform/policy/common/copilotManagedSettings.js';
 import { IProductService } from '../../../../../../../platform/product/common/productService.js';
@@ -36,7 +37,7 @@ import { IAgentHostModelRouterStatusService } from '../../../agentSessions/agent
 import { IAgentHostModelSourceStatusService } from '../../../agentSessions/agentHost/agentHostModelSourceStatusService.js';
 import { ChatConfiguration, MANAGE_CHAT_COMMAND_ID, MODEL_ROUTERS_EDITOR_ID } from '../../../../common/constants.js';
 import { getLanguageModelDisplayNameWithSubscriptionSource } from '../../../../common/languageModelSourcePresentation.js';
-import { localChatInferenceLabels, localChatModelId } from '../../../../common/localChatModelsConfiguration.js';
+import { localChatInferenceLabels } from '../../../../common/localChatModelsConfiguration.js';
 import { ChatEntitlement, IChatEntitlementService } from '../../../../../../services/chat/common/chatEntitlementService.js';
 import { IModelPickerDelegate } from './modelPickerActionItem.js';
 import { CHAT_SETUP_ACTION_ID } from '../../../actions/chatActions.js';
