@@ -18,6 +18,26 @@ const GIB = 1024 * MIB;
 const PROBE_TIMEOUT_MS = 15_000;
 const PROBE_OUTPUT_CAP_BYTES = 64 * 1024;
 
+/** Parses `vm_stat`: free + inactive + speculative + purgeable pages, in bytes. */
+export function parseVmStatAvailableBytes(output: string): number | undefined {
+	const pageSize = Number(/page size of (?<size>\d+) bytes/.exec(output)?.groups?.size);
+	if (!Number.isFinite(pageSize) || pageSize <= 0) {
+		return undefined;
+	}
+	const pages = (label: string) => Number(new RegExp(`^Pages ${label}:\\s+(?<pages>\\d+)\\.`, 'm').exec(output)?.groups?.pages ?? 0);
+	return (pages('free') + pages('inactive') + pages('speculative') + pages('purgeable')) * pageSize;
+}
+
+/** `os.freemem()`; on macOS the larger of it and the `vm_stat`-derived available memory. Never cached. */
+export async function readFreeSystemMemory(runner: IProcessRunner, platform: NodeJS.Platform): Promise<number> {
+	const free = os.freemem();
+	if (platform !== 'darwin') {
+		return free;
+	}
+	const result = await runner.run('/usr/bin/vm_stat', [], { timeoutMs: 5_000, maxOutputBytes: 16 * 1024 });
+	return Math.max(free, result.exitCode === 0 ? parseVmStatAvailableBytes(result.stdout) ?? 0 : 0);
+}
+
 /** Qualcomm PCI vendor ids (DXGI reports either form). */
 const QUALCOMM_VENDOR_IDS = new Set([0x5143, 0x4D4F4351]);
 /** NVIDIA's PCI vendor id. */

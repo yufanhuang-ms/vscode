@@ -6,6 +6,7 @@
 import { ChildProcess, fork } from 'child_process';
 import { randomInt, randomUUID } from 'crypto';
 import { constants, promises as fs } from 'fs';
+import { totalmem } from 'os';
 import { RunOnceScheduler, Sequencer, SequencerByKey, timeout } from '../../../base/common/async.js';
 import { abortOnDispose } from '../../../base/common/cancellation.js';
 import { toErrorMessage } from '../../../base/common/errorMessage.js';
@@ -20,14 +21,47 @@ import { findFreePortFaster } from '../../../base/node/ports.js';
 import { localize } from '../../../nls.js';
 import { LocalModelLlamaServerPathSettingId } from '../../agentHost/common/localModel.js';
 import { LocalModelDownloadError, ModelDownloader, RequestServiceHttpClient } from '../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
+import { estimateContextMemoryBytes, IGgufModelMetadata } from '../../agentHost/node/copilot/localModelBridge/shim/gguf.js';
+import { readFreeSystemMemory } from '../../agentHost/node/copilot/localModelBridge/shim/gpuMemoryProbe.js';
 import { buildProbeEnvironment } from '../../agentHost/node/copilot/localModelBridge/shim/llamaCppRuntime.js';
+import { NodeProcessRunner } from '../../agentHost/node/copilot/localModelBridge/shim/processRunner.js';
+import { computeFootprintBytes } from '../../agentHost/node/copilot/localModelBridge/shim/servingProfile.js';
 import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { INativeEnvironmentService } from '../../environment/common/environment.js';
 import { ILogService } from '../../log/common/log.js';
 import { IRequestService } from '../../request/common/request.js';
-import { ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../common/localChatModels.js';
+import { ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, LocalChatModel, localChatModels, variantDownloadBytes } from '../common/localChatModels.js';
 
-type LocalChatModel = typeof localChatModels[number];
+// Architecture metadata from the pinned GGUF headers, available before downloading any weights.
+const memoryProfiles: Record<LocalChatModel['id'], IGgufModelMetadata> = {
+	'qwen4-35b-a3b': {
+		architecture: 'qwen4exp', blockCount: 41, embeddingLength: 2048, headCount: 16, headCountKv: 2, keyLength: 256, valueLength: 256,
+		vocabSize: 248320, fullAttentionInterval: 4, ssm: { convKernel: 4, stateSize: 128, groupCount: 16, innerSize: 4096 },
+	},
+	'qwen3.8-27b': {
+		architecture: 'qwen35', blockCount: 65, embeddingLength: 5120, headCount: 24, headCountKv: 4, keyLength: 256, valueLength: 256,
+		vocabSize: 248320, fullAttentionInterval: 4, ssm: { convKernel: 4, stateSize: 128, groupCount: 16, innerSize: 6144 },
+	},
+	'muse-glimmer-1.5-30b': {
+		architecture: 'muse-glimmer', blockCount: 52, embeddingLength: 6656, headCount: 32, headCountKv: 2, keyLength: 128, valueLength: 128,
+		vocabSize: 202048, slidingWindow: 2048, slidingWindowLayers: Array.from({ length: 52 }, (_, i) => (i + 1) % 4 !== 0),
+	},
+	'inkling-2-mini': {
+		// The 12-layer core runs three times, with separate cache entries for each pass.
+		architecture: 'inkling2_loop', blockCount: 48, embeddingLength: 2304, headCount: 24, headCountKv: 8, keyLength: 128, valueLength: 128,
+		vocabSize: 201024, slidingWindow: 1024, slidingWindowLayers: Array.from({ length: 48 }, (_, i) => (i + 1) % 6 !== 0),
+	},
+};
+
+export function estimateLocalChatMemory(model: LocalChatModel, variant: ILocalChatVariant, contextSize: number): number {
+	const contextBytes = estimateContextMemoryBytes(memoryProfiles[model.id], localChatContextSize(contextSize));
+	return computeFootprintBytes({ primaryBytes: variantDownloadBytes(variant), draftBytes: 0, contextBytes });
+}
+
+interface ISelectedLocalModel {
+	readonly id: string;
+	readonly variant: ILocalChatVariant;
+}
 
 /** The single-slot router forwards each worker's native prompt progress prefixed by its port. */
 export class LocalChatPrefillProgress {
@@ -102,8 +136,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function createLocalChatPreset(models: readonly LocalChatModel[], contextSizes: Readonly<Record<string, number>>): string {
-	return ['version = 1', ...models.map(model => `[${model.id}]\nmodel = ${model.id}/${model.files[0].relativePath}\nctx-size = ${localChatContextSize(contextSizes[model.id])}`)].join('\n');
+export function createLocalChatPreset(models: readonly ISelectedLocalModel[], contextSizes: Readonly<Record<string, number>>): string {
+	return ['version = 1', ...models.map(({ id, variant }) => `[${id}]\nmodel = ${id}/${variant.files[0].relativePath}\nctx-size = ${localChatContextSize(contextSizes[id])}`)].join('\n');
 }
 
 export function isLocalChatModelUrl(value: string): boolean {
@@ -148,7 +182,7 @@ class LocalChatRouter extends Disposable {
 		super();
 	}
 
-	async serve(binary: string, models: readonly LocalChatModel[], contextSizes: Readonly<Record<string, number>>): Promise<ILocalChatEndpoint> {
+	async serve(binary: string, models: readonly ISelectedLocalModel[], contextSizes: Readonly<Record<string, number>>): Promise<ILocalChatEndpoint> {
 		if (!this.directory) {
 			const directory = await fs.mkdtemp(join(this.temp, 'vscode-local-models-'));
 			if (this._store.isDisposed) {
@@ -250,6 +284,7 @@ class LocalChatRouter extends Disposable {
 
 export class LocalChatModelsService extends Disposable implements ILocalChatModelsService {
 	declare readonly _serviceBrand: undefined;
+	protected readonly totalBytes = totalmem();
 	private readonly change = this._register(new Emitter<ILocalChatModelStatus>());
 	readonly onDidChangeStatus = this.change.event;
 	private readonly statuses = new Map<string, ILocalChatModelStatus>();
@@ -257,7 +292,8 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	private readonly downloads = this._register(new DisposableMap<string, DisposableStore>());
 	private readonly transfers = new SequencerByKey<string>();
 	private readonly routerQueue = new Sequencer();
-	private readonly verified = new Set<string>();
+	private readonly verified = new Map<string, ILocalChatVariant>();
+	private readonly requested = new Map<string, ILocalChatVariant>();
 	private readonly staleLocks = new Set<string>();
 	private readonly downloader: ModelDownloader;
 	private readonly home: string;
@@ -277,7 +313,7 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		this._register(configuration.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(LocalModelLlamaServerPathSettingId) && this.verified.size) {
 				this.stopRouter();
-				for (const id of this.verified) {
+				for (const id of this.verified.keys()) {
 					this.update({ id, phase: 'starting' });
 				}
 				this.refreshRouter();
@@ -322,41 +358,63 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		return change.event;
 	}
 
-	async getInstalledModelIds(): Promise<readonly string[]> {
-		const installed: string[] = [];
+	async getDeviceInfo(): Promise<ILocalChatDeviceInfo> {
+		const installedFiles: string[] = [];
+		const estimates: Record<string, Record<number, number>> = {};
 		for (const model of localChatModels) {
-			try {
-				const stats = await Promise.all(model.files.map(file => fs.stat(join(this.home, model.id, file.relativePath))));
-				if (stats.every((stat, index) => stat.isFile() && stat.size === model.files[index].sizeBytes)) {
-					installed.push(model.id);
-				}
-			} catch (error) {
-				const code = (error as NodeJS.ErrnoException).code;
-				if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-					throw error;
+			for (const variant of model.variants) {
+				const key = variant.files[0].relativePath;
+				estimates[key] = Object.fromEntries(localChatContextSizes.map(size => [size, estimateLocalChatMemory(model, variant, size)]));
+				try {
+					const stats = await Promise.all(variant.files.map(file => fs.stat(join(this.home, model.id, file.relativePath))));
+					if (stats.every((stat, index) => stat.isFile() && stat.size === variant.files[index].sizeBytes)) {
+						installedFiles.push(key);
+					}
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException).code;
+					if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+						throw error;
+					}
 				}
 			}
 		}
-		return installed;
+		const availableBytes = Math.min(this.totalBytes, await readFreeSystemMemory(new NodeProcessRunner(), process.platform));
+		return { totalBytes: this.totalBytes, availableBytes, installedFiles, estimates };
 	}
 
-	async configure(ids: readonly string[], contextSizes: Readonly<Record<string, number>>): Promise<readonly ILocalChatModelStatus[]> {
+	async configure(ids: readonly string[], contextSizes: Readonly<Record<string, number>>, quantizations: Readonly<Record<string, string>>): Promise<readonly ILocalChatModelStatus[]> {
 		let refresh = false;
 		for (const model of localChatModels) {
-			if (ids.includes(model.id)) {
-				if (this.verified.has(model.id) && localChatContextSize(contextSizes[model.id]) !== localChatContextSize(this.contextSizes[model.id])) {
-					refresh = true;
-					this.update({ id: model.id, phase: 'starting' });
-				} else if (!this.downloads.has(model.id)) {
-					const store = new DisposableStore();
-					this.downloads.set(model.id, store);
-					this.update({ id: model.id, phase: 'downloading', percent: 0 });
-					this.transfers.queue(model.id, () => this.download(model, store));
+			const { id } = model;
+			const enabled = ids.includes(id);
+			const variant = enabled ? model.variants.find(candidate => candidate.quantization === quantizations[id]) : undefined;
+			const tooLarge = variant && estimateLocalChatMemory(model, variant, contextSizes[id]) > this.totalBytes;
+			if (this.requested.get(id) !== variant || tooLarge) {
+				this.downloads.deleteAndDispose(id);
+				this.requested.delete(id);
+				refresh = this.verified.delete(id) || refresh;
+			}
+			if (!enabled) {
+				if (this.statuses.has(id)) {
+					this.update({ id, phase: 'off' });
 				}
-			} else if (this.downloads.has(model.id)) {
-				this.downloads.deleteAndDispose(model.id);
-				refresh = this.verified.delete(model.id) || refresh;
-				this.update({ id: model.id, phase: 'off' });
+				continue;
+			}
+			if (!variant || tooLarge) {
+				this.update({ id, phase: 'error', error: !variant
+					? localize('localChatModels.unknownVariant', "Unknown model variant.")
+					: localize('localChatModels.tooLarge', "This variant exceeds device memory. Choose a smaller variant or context size.") });
+				continue;
+			}
+			this.requested.set(id, variant);
+			if (this.verified.has(id) && localChatContextSize(contextSizes[id]) !== localChatContextSize(this.contextSizes[id])) {
+				refresh = true;
+				this.update({ id, phase: 'starting' });
+			} else if (!this.downloads.has(id)) {
+				const store = new DisposableStore();
+				this.downloads.set(id, store);
+				this.update({ id, phase: 'downloading', percent: 0 });
+				this.transfers.queue(id, () => this.download(id, variant, store));
 			}
 		}
 		this.contextSizes = contextSizes;
@@ -374,47 +432,48 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	}
 
 	private update(status: ILocalChatModelStatus): void {
+		status = { ...status, quantization: this.requested.get(status.id)?.quantization };
 		const previous = this.statuses.get(status.id);
-		if (previous?.phase !== status.phase || previous.percent !== status.percent || previous.error !== status.error) {
+		if (!equals(previous, status)) {
 			this.statuses.set(status.id, status);
 			this.change.fire(status);
 		}
 	}
 
-	private async download(model: LocalChatModel, store: DisposableStore): Promise<void> {
+	private async download(id: string, variant: ILocalChatVariant, store: DisposableStore): Promise<void> {
 		if (store.isDisposed) {
 			return;
 		}
-		const dir = join(this.home, model.id);
+		const dir = join(this.home, id);
 		try {
-			if (this.staleLocks.delete(model.id)) {
+			if (this.staleLocks.delete(id)) {
 				await this.downloader.clearStaleLock(dir);
 			}
 			if (store.isDisposed) {
 				return;
 			}
 			await this.downloader.download({
-				modelId: model.id, targetDir: dir, familyDir: dir, signal: abortOnDispose(store),
-				files: model.files.map(file => ({ ...file, url: `https://huggingface.co/${model.source}/${file.relativePath}` })),
+				modelId: id, targetDir: dir, familyDir: dir, signal: abortOnDispose(store),
+				files: variant.files.map(file => ({ ...file, url: `https://huggingface.co/${variant.source}/${file.relativePath}` })),
 				onProgress: progress => {
 					if (!store.isDisposed && progress.phase !== 'placing') {
-						this.update({ id: model.id, phase: progress.phase, percent: Math.floor(100 * progress.completedBytes / progress.totalBytes) });
+						this.update({ id, phase: progress.phase, percent: Math.floor(100 * progress.completedBytes / progress.totalBytes) });
 					}
 				}
 			});
 			if (!store.isDisposed) {
-				this.verified.add(model.id);
-				this.update({ id: model.id, phase: 'starting' });
+				this.verified.set(id, variant);
+				this.update({ id, phase: 'starting' });
 				this.refreshRouter();
 			}
 		} catch (error) {
 			if (!store.isDisposed) {
 				this.log.error('[LocalChatModels] Download failed', error);
 				if (error instanceof LocalModelDownloadError && error.code === 'staleLock') {
-					this.staleLocks.add(model.id);
+					this.staleLocks.add(id);
 				}
 				const reason = error instanceof LocalModelDownloadError ? error.code : toErrorMessage(error);
-				this.update({ id: model.id, phase: 'error', error: localize('localChatModels.downloadError', "Download failed ({0}). Turn off and on to retry.", reason) });
+				this.update({ id, phase: 'error', error: localize('localChatModels.downloadError', "Download failed ({0}). Turn off and on to retry.", reason) });
 			}
 		}
 	}
@@ -428,17 +487,16 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 			const router: LocalChatRouter = this.router.value ??= new LocalChatRouter(this.home, this.environment.tmpDir.fsPath, this.log, error => this.failRouter(router, error));
 			try {
 				const binary = await resolveServerPath(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId));
-				const models = localChatModels.filter(model => this.verified.has(model.id));
+				const models = Array.from(this.verified, ([id, variant]) => ({ id, variant }));
 				if (this.router.value !== router || !models.length) {
 					return;
 				}
 				const endpoint = await router.serve(binary, models, this.contextSizes);
 				if (this.router.value === router) {
-					this.endpoint = { ...endpoint, ids: endpoint.ids.filter(id => this.verified.has(id)) };
-					for (const { id } of models) {
-						if (this.verified.has(id)) {
-							this.update({ id, phase: 'available' });
-						}
+					const ids = models.filter(({ id, variant }) => this.verified.get(id) === variant).map(model => model.id);
+					this.endpoint = { ...endpoint, ids };
+					for (const id of ids) {
+						this.update({ id, phase: 'available' });
 					}
 				}
 			} catch (error) {
@@ -451,7 +509,7 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		if (this.router.value === router) {
 			this.log.error('[LocalChatModels] Server failed', error);
 			this.stopRouter();
-			for (const id of this.verified) {
+			for (const id of this.verified.keys()) {
 				this.update({ id, phase: 'error', error: toErrorMessage(error) });
 			}
 		}

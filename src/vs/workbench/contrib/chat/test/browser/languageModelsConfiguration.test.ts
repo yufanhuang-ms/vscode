@@ -7,11 +7,27 @@ import assert from 'assert';
 import { parse } from '../../../../../base/common/json.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { createTextModel } from '../../../../../editor/test/common/testTextModel.js';
+import { localChatModels } from '../../../../../platform/localChatModels/common/localChatModels.js';
 import { parseLanguageModelsProviderGroups } from '../../browser/languageModelsConfigurationService.js';
-import { canSetUpLocalChatModels, updateLocalChatModelsConfiguration } from '../../common/localChatModelsConfiguration.js';
+import { canSetUpLocalChatModels, getLocalChatVariantOptions, updateLocalChatModelsConfiguration } from '../../common/localChatModelsConfiguration.js';
 
 suite('LanguageModelsConfiguration', () => {
 	const testDisposables = ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('only variants exceeding total RAM are disabled, even when available RAM is low', () => {
+		const model = localChatModels[0];
+		const installedFiles = [model.variants[0].files[0].relativePath];
+		const gib = 1024 ** 3;
+		const estimates = Object.fromEntries(model.variants.map((variant, index) => [variant.files[0].relativePath, { 32768: [32, 48, 60][index] * gib }]));
+		const device = { totalBytes: 48 * gib, availableBytes: 32 * gib, installedFiles, estimates };
+		const states = model.variants.map((_, index) => getLocalChatVariantOptions(model, index, 32768, device));
+		assert.deepStrictEqual(states.map(({ options, selected, summary }) => {
+			const option = options[selected];
+			return [option.text.includes('Installed'), option.decoratorRight, summary.includes('Low free RAM'), option.isDisabled];
+		}), [
+			[true, '32 GiB · Fits', false, false], [false, '48 GiB · Fits', true, false], [false, '60 GiB · Too large', false, true]
+		]);
+	});
 
 	test('first-run Chat disablement allows local model setup, unlike explicit opt-outs and BYOK restrictions', () => {
 		const initial = { installed: true, disabled: true, completed: false };

@@ -9,8 +9,10 @@ import { equals } from '../../../../base/common/objects.js';
 import { IObservable, observableValue } from '../../../../base/common/observable.js';
 import { localize } from '../../../../nls.js';
 import { resolveModelTokenLimits } from '../../../../platform/agentHost/common/byokModelTokenLimits.js';
-import { ILocalChatEndpoint, localChatContextSize, localChatContextSizes, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
+import { ByteSize } from '../../../../platform/files/common/files.js';
+import { ILocalChatDeviceInfo, ILocalChatEndpoint, localChatContextSize, localChatContextSizes, LocalChatModel, localChatModels, variantDownloadBytes } from '../../../../platform/localChatModels/common/localChatModels.js';
 import type { IChatSentiment } from '../../../services/chat/common/chatEntitlementService.js';
+import type { ISettingInstallationVariants } from '../../preferences/common/preferences.js';
 import type { ILanguageModelChatMetadata, ILanguageModelConfigurationSchema } from './languageModels.js';
 import type { ILanguageModelsProviderGroup } from './languageModelsConfiguration.js';
 
@@ -21,6 +23,30 @@ const vendor = 'customendpoint';
 
 /** Desktop supplies a lazy status stream for each managed model. */
 export const localChatInferenceLabels = observableValue<ReadonlyMap<string, IObservable<string | undefined>> | undefined>('localChatInferenceLabels', undefined);
+
+export function getLocalChatVariantOptions(model: LocalChatModel, selected: number, contextSize: number, device: ILocalChatDeviceInfo): ISettingInstallationVariants {
+	const ram = (bytes: number) => localize('localChatModels.gib', "{0} GiB", (bytes / ByteSize.GB).toLocaleString(undefined, { maximumFractionDigits: 1 }));
+	const options = model.variants.map(variant => {
+		const file = variant.files[0].relativePath;
+		const installed = device.installedFiles.includes(file);
+		const required = device.estimates[file][contextSize];
+		const isDisabled = required > device.totalBytes;
+		const fit = isDisabled ? localize('localChatModels.overCapacity', "Too large") : localize('localChatModels.fits', "Fits");
+		const text = localize('localChatModels.variant', "GGUF {0}-bit · {1} · {2} GB", variant.bits, variant.quantization, (variantDownloadBytes(variant) / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 }));
+		return {
+			text: installed ? localize('localChatModels.downloaded', "{0} · Installed", text) : text,
+			decoratorRight: localize('localChatModels.fit', "{0} · {1}", ram(required), fit),
+			description: localize('localChatModels.requirement', "Estimated {0} at {1}K context · {2}", ram(required), contextSize / 1024, fit),
+			isDisabled,
+		};
+	});
+	const required = device.estimates[model.variants[selected].files[0].relativePath][contextSize];
+	const summary = localize('localChatModels.memory', "RAM: {0} total · {1} available · {2}", ram(device.totalBytes), ram(device.availableBytes), options[selected].description);
+	return {
+		options, selected,
+		summary: !options[selected].isDisabled && required > device.availableBytes ? localize('localChatModels.tight', "{0} · Low free RAM", summary) : summary
+	};
+}
 
 export function isLocalChatGroup(group: ILanguageModelsProviderGroup): boolean {
 	return group.name === name && group.vendor === vendor && group.apiKey === apiKey;

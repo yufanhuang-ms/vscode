@@ -22,7 +22,7 @@ import { AgentSandboxSettingId } from '../../../../../platform/sandbox/common/se
 import { IUserDataSyncEnablementService } from '../../../../../platform/userDataSync/common/userDataSync.js';
 import { ISetting } from '../../../../services/preferences/common/preferences.js';
 import { SettingsTarget } from '../../browser/preferencesWidgets.js';
-import { settingInstallations } from '../../common/preferences.js';
+import { ISettingInstallationVariants, settingInstallations } from '../../common/preferences.js';
 import { AbstractSettingRenderer, ISettingChangeEvent, SettingTreeRenderers } from '../../browser/settingsTree.js';
 import { SettingsTreeElement, SettingsTreeGroupElement, SettingsTreeModel, SettingsTreeSettingElement } from '../../browser/settingsTreeModels.js';
 import { ExperimentalSettingsService, IExperimentalSettingsService } from '../../../../services/configuration/common/experimentalSettings.js';
@@ -415,7 +415,8 @@ suite('SettingsTree renderer', () => {
 	test('installation status updates in place independently of the setting checkbox', () => {
 		const key = 'test.installation';
 		const status = observableValue('status', { text: 'Downloading 42%', ready: false });
-		settingInstallations.set(key, { name: 'Example Model', status });
+		const state = observableValue<ISettingInstallationVariants | undefined>('variants', undefined);
+		settingInstallations.set(key, { name: 'Example Model', status, variants: { state, select: () => assert.fail('Unexpected variant change') } });
 		store.add(toDisposable(() => settingInstallations.delete(key)));
 		const configuration = new class extends TestConfigurationService {
 			isSettingAppliedForAllProfiles(): boolean { return false; }
@@ -448,6 +449,13 @@ suite('SettingsTree renderer', () => {
 			{ check: false, accessible: 'Example Model, Downloading 42%. Install model', label: 'Downloading 42%' },
 			{ check: true, accessible: 'Example Model, Ready. Install model', label: 'Ready' }
 		]);
+
+		const sample = (summary: string) => ({ options: [{ text: '4-bit' }, { text: '6-bit' }], selected: 0, summary });
+		state.set(sample('16 GiB available'), undefined);
+		const select = container.querySelector<HTMLSelectElement>('.setting-installation-variants select')!;
+		select.selectedIndex = 1; // Highlighted but not yet committed with Enter.
+		state.set(sample('15 GiB available'), undefined);
+		assert.deepStrictEqual([select.selectedIndex, select.getAttribute('aria-label')], [1, 'Example Model variant. 15 GiB available']);
 	});
 
 	test('disposes the setting toolbar with its template', () => {

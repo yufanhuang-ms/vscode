@@ -16,8 +16,21 @@ import { IProductService } from '../../../../platform/product/common/productServ
 import { IChatEntitlementService } from '../../../services/chat/common/chatEntitlementService.js';
 import { ISearchResult, ISettingsEditorModel } from '../../../services/preferences/common/preferences.js';
 
+export interface ISettingInstallationVariants {
+	readonly options: { text: string; decoratorRight?: string; description?: string; isDisabled?: boolean }[];
+	readonly selected: number;
+	readonly summary: string;
+}
+
 /** Live installation status for settings whose checkbox requests a download rather than indicating readiness. */
-export const settingInstallations = new Map<string, { readonly name: string; readonly status: IObservable<{ text: string; ready: boolean; disabled?: boolean }> }>();
+export const settingInstallations = new Map<string, {
+	readonly name: string;
+	readonly status: IObservable<{ text: string; ready: boolean; disabled?: boolean }>;
+	readonly variants?: {
+		readonly state: IObservable<ISettingInstallationVariants | undefined>;
+		select(index: number): void;
+	};
+}>();
 
 export interface IWorkbenchSettingsConfiguration {
 	workbench: {

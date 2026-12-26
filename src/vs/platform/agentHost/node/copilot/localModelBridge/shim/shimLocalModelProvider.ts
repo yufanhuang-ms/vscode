@@ -30,7 +30,7 @@ import { CATALOG_REFRESH_INTERVAL_MS, CONTEXT_SIZE_OPTIONS, DEFAULT_CONTEXT_SIZE
 import { createLocalModelAcquisitionError, findResumablePartial, LocalModelDownloadError, ModelDownloader, reportLocalModelSetup, RequestServiceHttpClient, resolveModelFilePath, toTelemetryArchitecture, type ILocalModelSetupEvent } from './downloader.js';
 import { detectChatTemplateThinking, type LocalModelThinkingSupport } from '../localModelThinking.js';
 import { estimateContextMemory, estimateContextMemoryBytes, hasRecurrentLayers, LLAMA_DEFAULT_BATCH, LLAMA_DEFAULT_UBATCH, readGgufArchitectureFromFile, readGgufModelMetadataFromFile, type GgufArchitectureRead, type IGgufModelMetadata } from './gguf.js';
-import { GpuMemoryProbe, NVIDIA_VENDOR_ID, toLocalModelDeviceVendor, type IGpuAdapter, type IGpuMemoryProbeResult } from './gpuMemoryProbe.js';
+import { GpuMemoryProbe, NVIDIA_VENDOR_ID, readFreeSystemMemory, toLocalModelDeviceVendor, type IGpuAdapter, type IGpuMemoryProbeResult } from './gpuMemoryProbe.js';
 import { createLlamaRuntimeError, createLlamaRuntimeMissingError, getFlagSupport, getLlamaServerKey, LlamaCppRuntime, sanitizeLlamaArchitecture, type ILlamaRuntimeResolution, type LlamaArchitectureSupport } from './llamaCppRuntime.js';
 import { buildLlamaPresetArgs, parseLlamaConfigJson, parseLlamaPreset, type ILlamaPreset } from './llamaPreset.js';
 import { isSha256Hex, isValidCapiId, isValidFamilyId, LocalModelCatalogError, ModelCatalog, sanitizeDisplayName, sourceKey, toLocalModelOffer, computeCatalogState, type ILocalModelProfile, type IMergedCatalogFamily, type IResolvedModelVersion } from './modelCatalog.js';
@@ -3058,26 +3058,6 @@ export interface INodeShimLocalModelProviderHostOptions {
 	readonly env?: Readonly<Record<string, string | undefined>>;
 	/** Runs short-lived processes (probes, OS tools); defaults to the Node runner. */
 	readonly runner?: IProcessRunner;
-}
-
-/** Parses `vm_stat`: free + inactive + speculative + purgeable pages, in bytes. Pure. */
-export function parseVmStatAvailableBytes(output: string): number | undefined {
-	const pageSize = Number(/page size of (?<size>\d+) bytes/.exec(output)?.groups?.size);
-	if (!Number.isFinite(pageSize) || pageSize <= 0) {
-		return undefined;
-	}
-	const pages = (label: string) => Number(new RegExp(`^Pages ${label}:\\s+(?<pages>\\d+)\\.`, 'm').exec(output)?.groups?.pages ?? 0);
-	return (pages('free') + pages('inactive') + pages('speculative') + pages('purgeable')) * pageSize;
-}
-
-/** `os.freemem()`; on macOS the larger of it and the `vm_stat`-derived available memory. Never cached. */
-export async function readFreeSystemMemory(runner: IProcessRunner, platform: NodeJS.Platform): Promise<number> {
-	const free = os.freemem();
-	if (platform !== 'darwin') {
-		return free;
-	}
-	const result = await runner.run('/usr/bin/vm_stat', [], { timeoutMs: 5_000, maxOutputBytes: 16 * 1024 });
-	return Math.max(free, result.exitCode === 0 ? parseVmStatAvailableBytes(result.stdout) ?? 0 : 0);
 }
 
 async function readSmallTextFile(filePath: string, maxBytes: number): Promise<string | undefined> {

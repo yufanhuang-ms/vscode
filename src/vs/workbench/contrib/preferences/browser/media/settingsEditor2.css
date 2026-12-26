@@ -669,6 +669,30 @@
 	margin-inline-end: var(--vscode-spacing-size40);
 }
 
+.settings-editor .setting-installation-variants {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--vscode-spacing-size80);
+	margin-top: var(--vscode-spacing-size80);
+	margin-inline-start: var(--vscode-spacing-size240);
+	color: var(--vscode-descriptionForeground);
+}
+
+.settings-editor .setting-installation-variants .select-container {
+	min-width: 0;
+	width: 34em;
+	max-width: 100%;
+}
+
+.settings-editor > .settings-body .settings-tree-container .setting-item-contents .setting-installation-variants .monaco-select-box {
+	width: 100%;
+	padding-inline-end: var(--vscode-spacing-size240);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	overflow: hidden;
+}
+
 .settings-editor > .settings-body .settings-tree-container .setting-item-bool .setting-value-checkbox {
 	height: 18px;
 	width: 18px;

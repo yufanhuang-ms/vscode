@@ -30,6 +30,7 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { IJSONSchema } from '../../../../base/common/jsonSchema.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, isDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { equals } from '../../../../base/common/objects.js';
 import { autorun } from '../../../../base/common/observable.js';
 import { isIOS } from '../../../../base/common/platform.js';
 import { escapeRegExpCharacters } from '../../../../base/common/strings.js';
@@ -65,7 +66,7 @@ import { IExtensionService } from '../../../services/extensions/common/extension
 import { ISetting, ISettingsGroup, SETTINGS_AUTHORITY, SettingValueType } from '../../../services/preferences/common/preferences.js';
 import { getInvalidTypeError } from '../../../services/preferences/common/preferencesValidation.js';
 import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
-import { LANGUAGE_SETTING_TAG, SETTINGS_EDITOR_COMMAND_SHOW_CONTEXT_MENU, compareTwoNullableNumbers, settingInstallations } from '../common/preferences.js';
+import { ISettingInstallationVariants, LANGUAGE_SETTING_TAG, SETTINGS_EDITOR_COMMAND_SHOW_CONTEXT_MENU, compareTwoNullableNumbers, settingInstallations } from '../common/preferences.js';
 import { settingsNumberInputBackground, settingsNumberInputBorder, settingsNumberInputForeground, settingsSelectBackground, settingsSelectBorder, settingsSelectForeground, settingsSelectListBorder, settingsTextInputBackground, settingsTextInputBorder, settingsTextInputForeground } from '../common/settingsEditorColorRegistry.js';
 import { settingsMoreActionIcon } from './preferencesIcons.js';
 import { SettingsTarget } from './preferencesWidgets.js';
@@ -1890,24 +1891,22 @@ class SettingMultilineTextRenderer extends AbstractSettingTextRenderer implement
 	}
 }
 
+function createSettingSelectBox(contextViewService: IContextViewService, configService: IConfigurationService): SelectBox {
+	return new SelectBox([], 0, contextViewService, getSelectBoxStyles({
+		selectBackground: settingsSelectBackground,
+		selectForeground: settingsSelectForeground,
+		selectBorder: settingsSelectBorder,
+		selectListBorder: settingsSelectListBorder
+	}), { useCustomDrawn: !hasNativeContextMenu(configService) || !(isIOS && BrowserFeatures.pointerEvents) });
+}
+
 class SettingEnumRenderer extends AbstractSettingRenderer implements ITreeRenderer<SettingsTreeSettingElement, never, ISettingEnumItemTemplate> {
 	templateId = SETTINGS_ENUM_TEMPLATE_ID;
 
 	renderTemplate(container: HTMLElement): ISettingEnumItemTemplate {
 		const common = this.renderCommonTemplate(null, container, 'enum');
 
-		const styles = getSelectBoxStyles({
-			selectBackground: settingsSelectBackground,
-			selectForeground: settingsSelectForeground,
-			selectBorder: settingsSelectBorder,
-			selectListBorder: settingsSelectListBorder
-		});
-
-		const selectBox = new SelectBox([], 0, this._contextViewService, styles, {
-			useCustomDrawn: !hasNativeContextMenu(this._configService) || !(isIOS && BrowserFeatures.pointerEvents)
-		});
-
-		common.toDispose.add(selectBox);
+		const selectBox = common.toDispose.add(createSettingSelectBox(this._contextViewService, this._configService));
 		selectBox.render(common.controlElement);
 		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const selectElement = common.controlElement.querySelector('select');
@@ -2162,13 +2161,45 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 			const check = DOM.append(status, $('span.codicon.codicon-check', { 'aria-hidden': 'true' }));
 			const label = DOM.append(status, $('span'));
 			const description = renderAsPlaintext({ value: fixSettingLinks(dataElement.description, false) });
+			const variants = installation.variants;
+			const readOnly = dataElement.hasPolicyValue || dataElement.isAgentsReadOnly;
+			if (variants) {
+				const container = template.containerElement.insertBefore($('.setting-installation-variants'), template.deprecationWarningElement);
+				template.elementDisposables.add(toDisposable(() => container.remove()));
+				const select = template.elementDisposables.add(createSettingSelectBox(this._contextViewService, this._configService));
+				select.render(DOM.append(container, $('div')));
+				const summary = DOM.append(container, $('span'));
+				template.elementDisposables.add(DOM.addDisposableListener(container, DOM.EventType.MOUSE_DOWN, e => e.stopPropagation()));
+				template.elementDisposables.add(select.onDidSelect(e => {
+					const option = variants.state.get()?.options[e.index];
+					if (!readOnly && !installation.status.get().disabled && option && !option.isDisabled) {
+						variants.select(e.index);
+					}
+				}));
+				let previous: ISettingInstallationVariants | undefined;
+				template.elementDisposables.add(autorun(reader => {
+					const state = variants.state.read(reader);
+					// Reapplying the committed selection cancels keyboard navigation in an open dropdown.
+					if (state && (previous?.selected !== state.selected || !equals(previous.options, state.options))) {
+						select.setOptions(state.options, state.selected);
+					}
+					previous = state;
+					summary.textContent = state?.summary ?? localize('settings.checkingVariants', "Checking available variants…");
+					select.setAriaLabel(localize('settings.variant', "{0} variant. {1}", installation.name, summary.textContent));
+				}));
+				template.elementDisposables.add(autorun(reader => {
+					select.setEnabled(!readOnly && !installation.status.read(reader).disabled && !!variants.state.read(reader));
+				}));
+			}
 			let previousHeight = 0;
 			template.elementDisposables.add(autorun(reader => {
 				const { text, ready, disabled } = installation.status.read(reader);
+				const state = variants?.state.read(reader);
+				const blocked = !!variants && (!state || state.options[state.selected].isDisabled);
 				check.style.display = ready ? '' : 'none';
 				label.textContent = text;
-				template.checkbox.domNode.setAttribute('aria-label', localize('setting.installation', "{0}, {1}. {2}", installation.name, text, description));
-				const enabled = !disabled && !dataElement.hasPolicyValue && !dataElement.isAgentsReadOnly;
+				template.checkbox.domNode.setAttribute('aria-label', localize('setting.installation', "{0}, {1}. {2}", installation.name, text, state ? localize('setting.installationDetails', "{0}. {1}", state.summary, description) : description));
+				const enabled = !disabled && !readOnly && (!blocked || template.checkbox.checked);
 				if (template.checkbox.enabled !== enabled) {
 					if (!enabled) {
 						template.checkbox.disable();
@@ -2176,6 +2207,7 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 						template.checkbox.enable();
 						if (!dataElement.tabbable) {
 							template.checkbox.domNode.tabIndex = -1;
+							template.checkbox.domNode.setAttribute(AbstractSettingRenderer.ELEMENT_FOCUSABLE_ATTR, 'true');
 						}
 					}
 					template.descriptionElement.classList.toggle('disabled', !enabled);

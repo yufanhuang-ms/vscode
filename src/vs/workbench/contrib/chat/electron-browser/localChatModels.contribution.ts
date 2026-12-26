@@ -5,12 +5,12 @@
 
 import * as aria from '../../../../base/browser/ui/aria/aria.js';
 import { equals } from '../../../../base/common/arrays.js';
-import { Sequencer } from '../../../../base/common/async.js';
+import { RunOnceScheduler, Sequencer } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { equals as objectsEqual } from '../../../../base/common/objects.js';
-import { derived, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
+import { derived, derivedOpts, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
 import { localize } from '../../../../nls.js';
 import { getLocalModelSafetyDisclosure, LocalModelLlamaServerPathSettingId } from '../../../../platform/agentHost/common/localModel.js';
 import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
@@ -19,12 +19,13 @@ import { ConfigurationScope, Extensions, IConfigurationNode, IConfigurationRegis
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { registerSharedProcessRemoteService } from '../../../../platform/ipc/electron-browser/services.js';
-import { ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
+import { ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IProgressService } from '../../../../platform/progress/common/progress.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { ISecretStorageService } from '../../../../platform/secrets/common/secrets.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { ChatEntitlementContextKeys, IChatEntitlementService } from '../../../services/chat/common/chatEntitlementService.js';
 import { IWorkbenchExtensionEnablementService } from '../../../services/extensionManagement/common/extensionManagement.js';
@@ -33,7 +34,7 @@ import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.
 import { settingInstallations } from '../../preferences/common/preferences.js';
 import { ensureChatExtensionEnabled } from '../browser/chatManagement/chatModelSetup.js';
 import { ILanguageModelsConfigurationService } from '../common/languageModelsConfiguration.js';
-import { canSetUpLocalChatModels, isLocalChatGroup, localChatInferenceLabels, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
+import { canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInferenceLabels, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
 
 registerSharedProcessRemoteService(ILocalChatModelsService, 'localChatModels');
 
@@ -44,7 +45,7 @@ const settings: IConfigurationNode = {
 	properties: Object.fromEntries(localChatModels.map((model, order) => [model.setting, {
 		type: 'boolean', default: false, order, scope: ConfigurationScope.APPLICATION, ignoreSync: true,
 		tags: ['usesOnlineServices'],
-		markdownDescription: localize('localChatModels.description', "Enable Chat and download {0} ({1} GB) from Hugging Face to `~/.models`. Requires llama.cpp (`#{2}#`). Set effort and context size in the Chat model picker. Uncheck to hide this model without deleting its files. {3}", model.name, (model.files.reduce((sum, file) => sum + file.sizeBytes, 0) / 1e9).toFixed(1), LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
+		markdownDescription: localize('localChatModels.description', "Enable {0} in Chat with llama.cpp (`#{1}#`). While enabled, selecting a variant downloads it from Hugging Face to `~/.models`. Switching variants or disabling the model keeps its files. {2}", model.name, LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
 	}]))
 };
 
@@ -82,11 +83,40 @@ function getStatusText(status: ILocalChatModelStatus): string {
 class LocalChatModelsContribution extends Disposable {
 	static readonly ID = 'workbench.contrib.localChatModels';
 	private readonly queue = new Sequencer();
-	private readonly statuses = new Map(localChatModels.map(model => [model.id, observableValue(this, { text: getStatusText({ id: model.id, phase: 'off' }), ready: false, disabled: false })]));
+	private readonly statuses = new Map(localChatModels.map(model => [String(model.id), observableValue(this, { text: getStatusText({ id: model.id, phase: 'off' }), ready: false, disabled: false })]));
 	private selected: string[] = [];
-	private readonly installed = new Set<string>();
+	private readonly device = observableValue<ILocalChatDeviceInfo | undefined>(this, undefined);
+	private readonly variantIndices = new Map(localChatModels.map(model => [model.id, observableValue(this, 0)]));
+	private readonly contexts = new Map(localChatModels.map(model => [model.id, observableValue(this, localChatContextSize(undefined))]));
+	private quantizations: Record<string, string> = {};
 	private contextSizes: Record<string, number> = {};
 	private registered = false;
+
+	// All visible model rows share one memory sample. Stop sampling when the Settings rows are recycled.
+	private readonly deviceMonitor = derived(this, reader => {
+		const lifetime = reader.store;
+		let reportedError = false;
+		const scheduler = lifetime.add(new RunOnceScheduler(async () => {
+			try {
+				const device = await this.service.getDeviceInfo();
+				if (!lifetime.isDisposed) {
+					reportedError = false;
+					this.device.set(device, undefined);
+					this.refresh();
+				}
+			} catch (error) {
+				if (!lifetime.isDisposed && !reportedError) {
+					reportedError = true;
+					this.notifications.error(error);
+				}
+			}
+			if (!lifetime.isDisposed) {
+				scheduler.schedule(15000);
+			}
+		}, 0));
+		scheduler.schedule();
+		return this.device;
+	});
 
 	constructor(
 		@IConfigurationService private readonly configuration: IConfigurationService,
@@ -102,10 +132,36 @@ class LocalChatModelsContribution extends Disposable {
 		@IExtensionsWorkbenchService private readonly extensions: IExtensionsWorkbenchService,
 		@IWorkbenchExtensionEnablementService private readonly enablement: IWorkbenchExtensionEnablementService,
 		@IProgressService private readonly progress: IProgressService,
+		@IStorageService storage: IStorageService,
 	) {
 		super();
 		for (const model of localChatModels) {
-			settingInstallations.set(model.setting, { name: model.name, status: this.statuses.get(model.id)! });
+			const key = `chat.localModels.variant.${model.id}`;
+			const index = this.variantIndices.get(model.id)!;
+			const readSelection = () => {
+				const stored = storage.get(key, StorageScope.APPLICATION, model.variants[0].quantization);
+				index.set(Math.max(0, model.variants.findIndex(variant => variant.quantization === stored)), undefined);
+			};
+			readSelection();
+			this._register(storage.onDidChangeValue(StorageScope.APPLICATION, key, this._store)(() => {
+				readSelection();
+				this.refresh();
+			}));
+			const state = derivedOpts({ owner: this, equalsFn: objectsEqual }, reader => {
+				const device = this.deviceMonitor.read(reader).read(reader);
+				return device && getLocalChatVariantOptions(model, index.read(reader), this.contexts.get(model.id)!.read(reader), device);
+			});
+			settingInstallations.set(model.setting, {
+				name: model.name, status: this.statuses.get(model.id)!,
+				variants: {
+					state,
+					select: selected => {
+						if (this.canSetUp() && state.get()?.options[selected]?.isDisabled === false) {
+							storage.store(key, model.variants[selected].quantization, StorageScope.APPLICATION, StorageTarget.MACHINE);
+						}
+					}
+				}
+			});
 			this._register(toDisposable(() => settingInstallations.delete(model.setting)));
 		}
 		localChatInferenceLabels.set(new Map(localChatModels.map(({ id }) => {
@@ -140,14 +196,6 @@ class LocalChatModelsContribution extends Disposable {
 			}
 		}));
 		this.refresh();
-		this.service.getInstalledModelIds().then(ids => {
-			if (!this._store.isDisposed) {
-				for (const id of ids) {
-					this.installed.add(id);
-				}
-				this.refresh();
-			}
-		}, error => this.notifications.error(error));
 	}
 
 	private refresh(): void {
@@ -161,21 +209,31 @@ class LocalChatModelsContribution extends Disposable {
 			const { applicationValue, userLocalValue } = this.configuration.inspect<boolean>(model.setting);
 			return (applicationValue ?? userLocalValue) === true;
 		}).map(model => model.id) : [];
-		for (const [id, status] of this.statuses) {
-			if (!selected.includes(id)) {
+		const preferences = this.models.getLanguageModelsProviderGroups().find(isLocalChatGroup)?.settings;
+		const quantizations: Record<string, string> = {};
+		const contextSizes: Record<string, number> = {};
+		for (const model of localChatModels) {
+			const { id } = model;
+			const variant = model.variants[this.variantIndices.get(id)!.get()];
+			const contextSize = localChatContextSize(preferences?.[id]?.contextSize);
+			this.contexts.get(id)!.set(contextSize, undefined);
+			if (selected.includes(id)) {
+				quantizations[id] = variant.quantization;
+				contextSizes[id] = contextSize;
+			} else {
+				const installed = this.device.get()?.installedFiles.includes(variant.files[0].relativePath);
 				const text = !allowed ? localize('localChatModels.unavailable', "Chat or custom models are disabled.")
-					: this.installed.has(id) ? localize('localChatModels.installed', "Installed · Off") : getStatusText({ id, phase: 'off' });
-				status.set({ text, ready: false, disabled: !allowed }, undefined);
+					: installed ? localize('localChatModels.installed', "Installed · Off") : getStatusText({ id, phase: 'off' });
+				this.statuses.get(id)!.set({ text, ready: false, disabled: !allowed }, undefined);
 			}
 		}
-		const preferences = this.models.getLanguageModelsProviderGroups().find(isLocalChatGroup)?.settings;
-		const contextSizes = Object.fromEntries(selected.map(id => [id, localChatContextSize(preferences?.[id]?.contextSize)]));
-		if (equals(this.selected, selected) && objectsEqual(this.contextSizes, contextSizes)) {
+		if (equals(this.selected, selected) && objectsEqual(this.contextSizes, contextSizes) && objectsEqual(this.quantizations, quantizations)) {
 			return;
 		}
-		const removed = this.selected.some(id => !selected.includes(id));
+		const removed = this.selected.some(id => this.quantizations[id] !== quantizations[id]);
 		this.selected = selected;
 		this.contextSizes = contextSizes;
+		this.quantizations = quantizations;
 		this.configure(selected, removed).catch(error => {
 			if (this.selected !== selected) {
 				return;
@@ -192,6 +250,10 @@ class LocalChatModelsContribution extends Disposable {
 	}
 
 	private async configure(selected: string[], removed: boolean): Promise<void> {
+		await this.models.whenReady;
+		if (this._store.isDisposed || this.selected !== selected) {
+			return;
+		}
 		if (selected.length && this.chat.sentiment.disabled) {
 			for (const id of selected) {
 				this.showStatus({ id, phase: 'starting' });
@@ -202,7 +264,7 @@ class LocalChatModelsContribution extends Disposable {
 				return;
 			}
 		}
-		const statuses = await this.service.configure(selected, this.contextSizes);
+		const statuses = await this.service.configure(selected, this.contextSizes, this.quantizations);
 		if (this.selected !== selected) {
 			return;
 		}
@@ -217,10 +279,15 @@ class LocalChatModelsContribution extends Disposable {
 	}
 
 	private showStatus(status: ILocalChatModelStatus): void {
-		if (this.selected.includes(status.id)) {
+		if (this.selected.includes(status.id) && (!status.quantization || status.quantization === this.quantizations[status.id])) {
 			const state = this.statuses.get(status.id)!;
 			if (status.phase === 'available') {
-				this.installed.add(status.id);
+				const variant = localChatModels.find(model => model.id === status.id)?.variants.find(candidate => candidate.quantization === status.quantization);
+				const file = variant?.files[0].relativePath;
+				const device = this.device.get();
+				if (device && file && !device.installedFiles.includes(file)) {
+					this.device.set({ ...device, installedFiles: [...device.installedFiles, file] }, undefined);
+				}
 				if (state.get().ready) {
 					return;
 				}

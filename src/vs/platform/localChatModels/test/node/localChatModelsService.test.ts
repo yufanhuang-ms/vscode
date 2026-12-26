@@ -12,14 +12,19 @@ import { tmpdir } from 'os';
 import { bufferToStream, VSBuffer } from '../../../../base/common/buffer.js';
 import { FileAccess } from '../../../../base/common/network.js';
 import { join } from '../../../../base/common/path.js';
+import { URI } from '../../../../base/common/uri.js';
+import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { isAllowedDownloadUrl, ModelDownloader } from '../../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
+import { TestConfigurationService } from '../../../configuration/test/common/testConfigurationService.js';
+import { INativeEnvironmentService } from '../../../environment/common/environment.js';
 import { NullLogService } from '../../../log/common/log.js';
-import { localChatModels } from '../../common/localChatModels.js';
-import { createLocalChatPreset, isLocalChatModelUrl, LocalChatPrefillProgress, readLocalChatInferenceStatus } from '../../node/localChatModelsService.js';
+import { IRequestService } from '../../../request/common/request.js';
+import { localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
+import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus } from '../../node/localChatModelsService.js';
 
 suite('Local chat models', () => {
-	ensureNoDisposablesAreLeakedInTestSuite();
+	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	test('losing the shared process connection stops the router and its worker and removes the preset', async function () {
 		this.timeout(20000);
@@ -111,7 +116,7 @@ suite('Local chat models', () => {
 	});
 
 	test('adding a second model preserves the first preset and applies independent context sizes', () => {
-		const models = localChatModels.filter(model => model.id === 'qwen3.8-27b' || model.id === 'inkling-2-mini');
+		const models = localChatModels.filter(model => model.id === 'qwen3.8-27b' || model.id === 'inkling-2-mini').map(model => ({ id: model.id, variant: model.variants[0] }));
 		const sizes = { 'qwen3.8-27b': 65536 };
 		const first = createLocalChatPreset([models[0]], sizes);
 		const both = createLocalChatPreset(models, sizes);
@@ -124,6 +129,40 @@ suite('Local chat models', () => {
 			preserved: true,
 			initial: ['ctx-size = 65536', 'ctx-size = 32768'],
 			updated: ['ctx-size = 65536', 'ctx-size = 262144'],
+		});
+	});
+
+	test('the shared process rejects an oversized variant before starting any transfer', async () => {
+		const model = localChatModels[0];
+		const variant = model.variants[2];
+		const configuration = new TestConfigurationService();
+		store.add(configuration.onDidChangeConfigurationEmitter);
+		const service = store.add(new class extends LocalChatModelsService {
+			protected override readonly totalBytes = estimateLocalChatMemory(model, variant, 32768) - 1;
+		}(
+			new class extends mock<INativeEnvironmentService>() { override readonly userHome = URI.file(tmpdir()); }(),
+			configuration, new class extends mock<IRequestService>() { }(), new NullLogService()
+		));
+		const statuses = await service.configure([model.id], {}, { [model.id]: variant.quantization });
+		assert.deepStrictEqual(statuses.map(status => [status.id, status.phase, status.error]), [
+			[model.id, 'error', 'This variant exceeds device memory. Choose a smaller variant or context size.']
+		]);
+	});
+
+	test('switching a sharded variant changes only the weights, and memory accounts for both shards and context', () => {
+		const model = localChatModels.find(model => model.id === 'qwen4-35b-a3b')!;
+		const [small, , large] = model.variants;
+		const preset = createLocalChatPreset([{ id: model.id, variant: large }], {});
+		const smallMemory = estimateLocalChatMemory(model, small, 32768);
+		const largeMemory = estimateLocalChatMemory(model, large, 32768);
+		assert.deepStrictEqual({
+			preset: preset.split('\n').slice(1),
+			accountsForShards: largeMemory > variantDownloadBytes(large),
+			largerWeights: largeMemory > smallMemory,
+			largerContext: estimateLocalChatMemory(model, large, 262144) > largeMemory,
+		}, {
+			preset: ['[qwen4-35b-a3b]', 'model = qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf', 'ctx-size = 32768'],
+			accountsForShards: true, largerWeights: true, largerContext: true,
 		});
 	});
 
