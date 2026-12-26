@@ -37,7 +37,7 @@ import { ModelPickerActionItem, IModelPickerDelegate } from '../../../../../brow
 import { ModelPickerWidget } from '../../../../../browser/widget/input/modelPicker/modelPickerWidget.js';
 import { IModelPickerComparison, IModelPickerComparisonState } from '../../../../../browser/widget/input/modelPicker/modelPickerComparison.js';
 import { ILanguageModelChatMetadata, ILanguageModelChatMetadataAndIdentifier, ILanguageModelsService } from '../../../../../common/languageModels.js';
-import { localChatInferenceLabels } from '../../../../../common/localChatModelsConfiguration.js';
+import { ILocalChatInference, localChatInference } from '../../../../../common/localChatModelsConfiguration.js';
 import { SessionType } from '../../../../../common/chatSessionsService.js';
 import { ChatConfiguration } from '../../../../../common/constants.js';
 import { NullLanguageModelsService } from '../../../../common/languageModels.js';
@@ -202,29 +202,56 @@ suite('ModelPickerActionItem', () => {
 		const model = createModel('Inkling 2 Mini');
 		const copy = { identifier: `agent-host-copilotcli:${original}`, metadata: { ...model.metadata, byokModelIdentifier: original } };
 		const other = createModel('Other');
-		const phase = observableValue('inference', 'Loading');
-		const previous = localChatInferenceLabels.get();
-		disposables.add(toDisposable(() => localChatInferenceLabels.set(previous, undefined)));
-		localChatInferenceLabels.set(new Map([['inkling-2-mini', phase]]), undefined);
+		const phase = observableValue<ILocalChatInference>('inference', { label: 'Loading' });
+		const previous = localChatInference.get();
+		disposables.add(toDisposable(() => localChatInference.set(previous, undefined)));
+		localChatInference.set(new Map([['inkling-2-mini', phase]]), undefined);
 		const { domNode, currentModel, compact } = renderPicker(copy, { models: [copy, other] });
 		const button = domNode.querySelector<HTMLElement>('.model-picker-config')!;
 		const loading = button.textContent;
-		phase.set('Prefilling', undefined);
+		phase.set({ label: 'Prefilling' }, undefined);
 		const prefilling = button.textContent;
-		phase.set('Prefilling 42%', undefined);
+		phase.set({ label: 'Prefilling 42%' }, undefined);
 		const progress = [button.textContent, button.ariaLabel?.includes('Prefilling 42%')];
 		compact.set(true, undefined);
 		const hidden = button.style.display;
-		phase.set('Decoding', undefined);
+		phase.set({ label: 'Decoding' }, undefined);
 		compact.set(false, undefined);
 		const decoding = button.textContent;
 		const accessible = button.ariaLabel?.includes('llama.cpp status: Decoding');
 		currentModel.set(other, undefined);
-		phase.set('Idle', undefined);
+		phase.set({ label: 'Idle' }, undefined);
 		assert.deepStrictEqual({ loading, prefilling, progress, hidden, decoding, accessible, other: button.textContent }, {
 			loading: 'High · 256K · Loading', prefilling: 'High · 256K · Prefilling', hidden: 'none',
 			progress: ['High · 256K · Prefilling 42%', true],
 			decoding: 'High · 256K · Decoding', accessible: true, other: 'High · 256K'
+		});
+	});
+
+	test('unload follows the local model status without opening the picker or changing the selection', () => {
+		const model = { ...createModel('Inkling 2 Mini'), identifier: 'customendpoint/VS Code Local Models/inkling-2-mini' };
+		const other = createModel('Other');
+		const phase = observableValue<ILocalChatInference>('inference', { label: 'Decoding' });
+		const previous = localChatInference.get();
+		disposables.add(toDisposable(() => localChatInference.set(previous, undefined)));
+		localChatInference.set(new Map([['inkling-2-mini', phase]]), undefined);
+		const calls: string[] = [];
+		const { domNode, compact, currentModel } = renderPicker(model, { models: [model, other], showPicker: () => { calls.push('picker'); return true; } });
+		const button = domNode.querySelector<HTMLElement>('.model-picker-unload')!;
+		const busy = button.ariaDisabled;
+		button.click();
+		phase.set({ label: 'Idle', unload: () => calls.push('unload') }, undefined);
+		compact.set(true, undefined);
+		const compactDisplay = button.style.display;
+		compact.set(false, undefined);
+		button.click();
+		phase.set({ label: 'Unloaded' }, undefined);
+		button.click();
+		const unloaded = [button.ariaDisabled, button.ariaLabel, currentModel.get()?.identifier];
+		currentModel.set(other, undefined);
+		assert.deepStrictEqual({ calls, busy, compactDisplay, unloaded, other: button.style.display }, {
+			calls: ['unload'], busy: 'true', compactDisplay: 'none',
+			unloaded: ['true', 'Unload Inkling 2 Mini from Memory', model.identifier], other: 'none'
 		});
 	});
 

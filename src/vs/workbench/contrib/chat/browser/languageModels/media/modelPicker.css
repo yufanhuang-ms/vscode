@@ -92,7 +92,8 @@
 	white-space: nowrap;
 }
 
-.chat-input-picker-item .action-label.model-picker-split .model-picker-config {
+.chat-input-picker-item .action-label.model-picker-split .model-picker-config,
+.chat-input-picker-item .action-label.model-picker-split .model-picker-unload {
 	flex-shrink: 0;
 }
 

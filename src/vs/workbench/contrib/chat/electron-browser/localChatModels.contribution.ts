@@ -19,7 +19,7 @@ import { ConfigurationScope, Extensions, IConfigurationNode, IConfigurationRegis
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { registerSharedProcessRemoteService } from '../../../../platform/ipc/electron-browser/services.js';
-import { ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
+import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IProgressService } from '../../../../platform/progress/common/progress.js';
@@ -34,7 +34,7 @@ import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.
 import { settingInstallations } from '../../preferences/common/preferences.js';
 import { ensureChatExtensionEnabled } from '../browser/chatManagement/chatModelSetup.js';
 import { ILanguageModelsConfigurationService } from '../common/languageModelsConfiguration.js';
-import { canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInferenceLabels, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
+import { canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInference, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
 
 registerSharedProcessRemoteService(ILocalChatModelsService, 'localChatModels');
 
@@ -164,12 +164,36 @@ class LocalChatModelsContribution extends Disposable {
 			});
 			this._register(toDisposable(() => settingInstallations.delete(model.setting)));
 		}
-		localChatInferenceLabels.set(new Map(localChatModels.map(({ id }) => {
+		localChatInference.set(new Map(localChatModels.map(({ id, name }) => {
 			const status = this.statuses.get(id)!;
-			const label = observableFromEvent(this, service.onDynamicInferenceStatus(id), state => state && inferenceLabel(state));
-			return [id, derived(this, reader => status.read(reader).ready ? label.read(reader) : undefined)];
+			const inference = observableFromEvent(this, service.onDynamicInferenceStatus(id), state => state);
+			const unloading = observableValue(this, false);
+			const unload = async () => {
+				if (unloading.get() || !status.get().ready || !this.canSetUp()) {
+					return;
+				}
+				unloading.set(true, undefined);
+				try {
+					await service.unload(id);
+					aria.status(localize('localChatModels.unloadedAnnouncement', "{0} unloaded from memory.", name));
+				} catch (error) {
+					this.notifications.error(error);
+				} finally {
+					unloading.set(false, undefined);
+				}
+			};
+			return [id, derived(this, reader => {
+				const state = status.read(reader).ready && inference.read(reader);
+				if (!state) {
+					return undefined;
+				}
+				if (unloading.read(reader)) {
+					return { label: localize('localChatModels.unloading', "Unloading…") };
+				}
+				return { label: inferenceLabel(state), unload: canUnloadLocalChatModel(state) ? unload : undefined };
+			})];
 		})), undefined);
-		this._register(toDisposable(() => localChatInferenceLabels.set(undefined, undefined)));
+		this._register(toDisposable(() => localChatInference.set(undefined, undefined)));
 		this._register(service.onDidChangeStatus(status => {
 			if (!this.selected.includes(status.id)) {
 				return;

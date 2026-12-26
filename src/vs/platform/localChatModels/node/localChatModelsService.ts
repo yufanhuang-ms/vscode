@@ -30,7 +30,7 @@ import { IConfigurationService } from '../../configuration/common/configuration.
 import { INativeEnvironmentService } from '../../environment/common/environment.js';
 import { ILogService } from '../../log/common/log.js';
 import { IRequestService } from '../../request/common/request.js';
-import { ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, LocalChatModel, localChatModels, variantDownloadBytes } from '../common/localChatModels.js';
+import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, LocalChatModel, localChatModels, variantDownloadBytes } from '../common/localChatModels.js';
 
 // Architecture metadata from the pinned GGUF headers, available before downloading any weights.
 const memoryProfiles: Record<LocalChatModel['id'], IGgufModelMetadata> = {
@@ -132,6 +132,21 @@ export async function readLocalChatInferenceStatus(id: string, request: (path: s
 	return { phase: typeof decoded === 'number' && decoded > 0 ? 'decoding' : 'busy' };
 }
 
+/** The picker may have sampled an idle slot before a request began in another window. */
+export async function unloadLocalChatModel(id: string, request: (path: string, body?: { model: string }) => Promise<unknown>): Promise<void> {
+	const status = await readLocalChatInferenceStatus(id, request);
+	if (status.phase === 'unloaded') {
+		return;
+	}
+	if (!canUnloadLocalChatModel(status)) {
+		throw new Error(localize('localChatModels.notIdle', "The model can only be unloaded when it is idle or sleeping."));
+	}
+	const result = await request('/models/unload?wait=1', { model: id });
+	if (!isRecord(result) || result.success !== true) {
+		throw new Error(localize('localChatModels.unloadFailed', "llama-server did not confirm that the model was unloaded."));
+	}
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -231,9 +246,13 @@ class LocalChatRouter extends Disposable {
 		return { url: `${this.baseUrl}/v1/chat/completions`, apiKey: this.apiKey, ids: models.map(model => model.id), contextSizes };
 	}
 
-	private async request(path: string, signal: AbortSignal): Promise<unknown> {
+	private async request(path: string, signal: AbortSignal, body?: { model: string }): Promise<unknown> {
+		const headers = new Headers({ Authorization: `Bearer ${this.apiKey}` });
+		if (body) {
+			headers.set('Content-Type', 'application/json');
+		}
 		const response = await fetch(`${this.baseUrl}${path}`, {
-			headers: { Authorization: `Bearer ${this.apiKey}` }, redirect: 'error', signal
+			headers, redirect: 'error', signal, method: body ? 'POST' : 'GET', body: JSON.stringify(body)
 		});
 		if (!response.ok) {
 			await response.body?.cancel();
@@ -245,6 +264,11 @@ class LocalChatRouter extends Disposable {
 	async getInferenceStatus(id: string, signal: AbortSignal): Promise<LocalChatInferenceStatus> {
 		const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
 		return readLocalChatInferenceStatus(id, path => this.request(path, timeoutSignal), this.prefill);
+	}
+
+	unload(id: string): Promise<void> {
+		const signal = AbortSignal.timeout(15000);
+		return unloadLocalChatModel(id, (path, body) => this.request(path, signal, body));
 	}
 
 	private async waitForStartup(): Promise<void> {
@@ -289,6 +313,7 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	readonly onDidChangeStatus = this.change.event;
 	private readonly statuses = new Map<string, ILocalChatModelStatus>();
 	private readonly inferenceMonitors = this._register(new DisposableSet<DisposableStore>());
+	private readonly didUnload = this._register(new Emitter<string>());
 	private readonly downloads = this._register(new DisposableMap<string, DisposableStore>());
 	private readonly transfers = new SequencerByKey<string>();
 	private readonly routerQueue = new Sequencer();
@@ -326,7 +351,12 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		this.inferenceMonitors.add(store);
 		const signal = abortOnDispose(store);
 		let previous: LocalChatInferenceStatus | undefined;
-		const scheduler = store.add(new RunOnceScheduler(async () => {
+		// Don't probe /slots while the router is stopping its worker. A transient
+		// failure would replace the confirmed unloaded state with "Status unavailable".
+		const scheduler = store.add(new RunOnceScheduler(() => this.routerQueue.queue(async () => {
+			if (store.isDisposed) {
+				return;
+			}
 			const router = this.router.value;
 			let status: LocalChatInferenceStatus = { phase: 'unavailable' };
 			if (router && this.endpoint?.ids.includes(id)) {
@@ -350,10 +380,16 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 				const active = phase === 'loading' || phase === 'prefilling' || phase === 'decoding' || phase === 'busy';
 				scheduler.schedule(active ? 300 : phase === 'unavailable' || phase === 'failed' ? 3000 : 1000);
 			}
-		}, 0));
+		}), 0));
 		const change = store.add(new Emitter<LocalChatInferenceStatus>({
 			onDidAddFirstListener: () => scheduler.schedule(),
 			onDidRemoveLastListener: () => this.inferenceMonitors.deleteAndDispose(store)
+		}));
+		store.add(this.didUnload.event(modelId => {
+			if (id === modelId && previous?.phase !== 'unloaded') {
+				previous = { phase: 'unloaded' };
+				change.fire(previous);
+			}
 		}));
 		return change.event;
 	}
@@ -429,6 +465,17 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 
 	async getEndpoint(): Promise<ILocalChatEndpoint | undefined> {
 		return this.endpoint;
+	}
+
+	unload(id: string): Promise<void> {
+		return this.routerQueue.queue(async () => {
+			const router = this.router.value;
+			if (!router || !this.endpoint?.ids.includes(id) || !this.verified.has(id)) {
+				throw new Error(localize('localChatModels.notAvailable', "The local model is no longer available."));
+			}
+			await router.unload(id);
+			this.didUnload.fire(id);
+		});
 	}
 
 	private update(status: ILocalChatModelStatus): void {

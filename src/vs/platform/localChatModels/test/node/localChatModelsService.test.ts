@@ -21,7 +21,7 @@ import { INativeEnvironmentService } from '../../../environment/common/environme
 import { NullLogService } from '../../../log/common/log.js';
 import { IRequestService } from '../../../request/common/request.js';
 import { localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
-import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus } from '../../node/localChatModelsService.js';
+import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus, unloadLocalChatModel } from '../../node/localChatModelsService.js';
 
 suite('Local chat models', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -71,6 +71,36 @@ suite('Local chat models', () => {
 			phases: ['unloaded', 'loading', 'sleeping', 'failed'],
 			paths: ['/models', '/models', '/models', '/models'],
 		});
+	});
+
+	test('unload rechecks live slots and waits for only the selected idle or sleeping worker', async () => {
+		const posts: { path: string; model: string }[] = [];
+		const unload = (value: string, busy = false) => unloadLocalChatModel('selected', async (path, body) => {
+			if (path === '/models') {
+				return { data: [{ id: 'other', status: { value: 'loaded' } }, { id: 'selected', status: { value } }] };
+			}
+			if (path === '/slots?model=selected&autoload=false') {
+				return [{ is_processing: busy }];
+			}
+			assert.ok(body);
+			posts.push({ path, model: body.model });
+			return { success: true };
+		});
+		await unload('unloaded');
+		await assert.rejects(unload('loading'), /idle or sleeping/);
+		await assert.rejects(unload('loaded', true), /idle or sleeping/);
+		await unload('loaded');
+		await unload('sleeping');
+		assert.deepStrictEqual(posts, [
+			{ path: '/models/unload?wait=1', model: 'selected' },
+			{ path: '/models/unload?wait=1', model: 'selected' }
+		]);
+	});
+
+	test('unload rejects an unconfirmed stop', async () => {
+		await assert.rejects(unloadLocalChatModel('selected', async path => path === '/models'
+			? { data: [{ id: 'selected', status: { value: 'sleeping' } }] }
+			: { success: false }), /did not confirm/);
 	});
 
 	test('slot activity distinguishes prompt processing from generation and ignores stale counts', async () => {

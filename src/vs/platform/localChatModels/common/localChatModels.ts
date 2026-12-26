@@ -128,6 +128,10 @@ export type LocalChatInferenceStatus =
 	| { readonly phase: 'unloaded' | 'loading' | 'sleeping' | 'idle' | 'decoding' | 'busy' | 'failed' | 'unavailable' }
 	| { readonly phase: 'prefilling'; readonly percent?: number; readonly processedTokens?: number };
 
+export function canUnloadLocalChatModel(status: LocalChatInferenceStatus): boolean {
+	return status.phase === 'idle' || status.phase === 'sleeping';
+}
+
 export interface ILocalChatEndpoint {
 	readonly url: string;
 	readonly apiKey: string;
@@ -141,6 +145,8 @@ export interface ILocalChatModelsService {
 	readonly _serviceBrand: undefined;
 	readonly onDidChangeStatus: Event<ILocalChatModelStatus>;
 	onDynamicInferenceStatus(id: string): Event<LocalChatInferenceStatus>;
+	/** Release the resident worker, keeping the verified weights registered for the next request. */
+	unload(id: string): Promise<void>;
 	getDeviceInfo(): Promise<ILocalChatDeviceInfo>;
 	configure(ids: readonly string[], contextSizes: Readonly<Record<string, number>>, quantizations: Readonly<Record<string, string>>): Promise<readonly ILocalChatModelStatus[]>;
 	getEndpoint(): Promise<ILocalChatEndpoint | undefined>;

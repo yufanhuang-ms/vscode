@@ -8,12 +8,14 @@ import '../../../languageModels/media/modelPicker.css';
 import * as dom from '../../../../../../../base/browser/dom.js';
 import { StandardKeyboardEvent } from '../../../../../../../base/browser/keyboardEvent.js';
 import { EventType as TouchEventType, Gesture } from '../../../../../../../base/browser/touch.js';
+import { Button } from '../../../../../../../base/browser/ui/button/button.js';
 import { renderIcon } from '../../../../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { getBaseLayerHoverDelegate } from '../../../../../../../base/browser/ui/hover/hoverDelegate2.js';
-import { getDefaultHoverDelegate } from '../../../../../../../base/browser/ui/hover/hoverDelegateFactory.js';
+import { createInstantHoverDelegate } from '../../../../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { Codicon } from '../../../../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../../../../base/common/event.js';
 import { KeyCode } from '../../../../../../../base/common/keyCodes.js';
+import { Lazy } from '../../../../../../../base/common/lazy.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../../../../base/common/lifecycle.js';
 import { disposableTimeout } from '../../../../../../../base/common/async.js';
 import { autorun, derived, IObservable, runOnChange } from '../../../../../../../base/common/observable.js';
@@ -29,6 +31,7 @@ import { IOpenerService } from '../../../../../../../platform/opener/common/open
 import { getManagedSupportUrl, IManagedSettingsService } from '../../../../../../../platform/policy/common/copilotManagedSettings.js';
 import { IProductService } from '../../../../../../../platform/product/common/productService.js';
 import { ITelemetryService } from '../../../../../../../platform/telemetry/common/telemetry.js';
+import { getButtonStyles } from '../../../../../../../platform/theme/browser/defaultStyles.js';
 import { COPILOT_HYDRA_FUSION_MAX_MODEL_ID, COPILOT_HYDRA_FUSION_MODEL_ID, isCopilotHydraFusionModelId } from '../../../../../../../platform/agentHost/common/copilotCliConfig.js';
 import { IStorageService } from '../../../../../../../platform/storage/common/storage.js';
 import { COPILOT_VENDOR_ID, getLanguageModelProviderDisplayName, ILanguageModelChatMetadataAndIdentifier, ILanguageModelsService, isUserProvidedModel } from '../../../../common/languageModels.js';
@@ -37,7 +40,7 @@ import { IAgentHostModelRouterStatusService } from '../../../agentSessions/agent
 import { IAgentHostModelSourceStatusService } from '../../../agentSessions/agentHost/agentHostModelSourceStatusService.js';
 import { ChatConfiguration, MANAGE_CHAT_COMMAND_ID, MODEL_ROUTERS_EDITOR_ID } from '../../../../common/constants.js';
 import { getLanguageModelDisplayNameWithSubscriptionSource } from '../../../../common/languageModelSourcePresentation.js';
-import { localChatInferenceLabels } from '../../../../common/localChatModelsConfiguration.js';
+import { localChatInference } from '../../../../common/localChatModelsConfiguration.js';
 import { ChatEntitlement, IChatEntitlementService } from '../../../../../../services/chat/common/chatEntitlementService.js';
 import { IModelPickerDelegate } from './modelPickerActionItem.js';
 import { CHAT_SETUP_ACTION_ID } from '../../../actions/chatActions.js';
@@ -150,13 +153,14 @@ export class ModelPickerWidget extends Disposable {
 	private _badgeIcon: HTMLElement | undefined;
 	private _nameButton: HTMLElement | undefined;
 	private _configButton: HTMLElement | undefined;
-	private readonly _inferenceLabel = derived(this, reader => {
+	private _unloadButton: Lazy<Button> | undefined;
+	private readonly _inference = derived(this, reader => {
 		const model = this._delegate.currentModel.read(reader);
 		const id = model && localChatModelId(model.metadata.byokModelIdentifier ?? model.identifier);
 		if (!id || this._compact?.read(reader) || this._minimal?.read(reader) || this._delegate.comparison?.summary.read(reader) || this._delegate.isSessionLoading?.read(reader)) {
 			return undefined;
 		}
-		return localChatInferenceLabels.read(reader)?.get(id)?.read(reader);
+		return localChatInference.read(reader)?.get(id)?.read(reader);
 	});
 	private _minimumWidth = MODEL_PICKER_MINIMUM_NAME_WIDTH;
 	private readonly _languageModelPicker = this._register(new MutableDisposable<LanguageModelPicker>());
@@ -199,7 +203,7 @@ export class ModelPickerWidget extends Disposable {
 			// Preserve fractional text widths so rounding does not leave space after the readout.
 			configurationWidth = this._configButton.getBoundingClientRect().width + margins;
 		}
-		const minimumWidth = nameWidth + configurationWidth;
+		const minimumWidth = nameWidth + configurationWidth + (this._unloadButton?.rawValue?.element.offsetWidth ?? 0);
 		if (this._minimumWidth !== minimumWidth) {
 			this._minimumWidth = minimumWidth;
 			this._onDidChangeMinimumWidth.fire(minimumWidth);
@@ -445,6 +449,10 @@ export class ModelPickerWidget extends Disposable {
 		if (this._domNode) {
 			this._domNode.classList.toggle('disabled', !enabled);
 			this._domNode.setAttribute('aria-disabled', String(!enabled));
+			const unload = this._unloadButton?.rawValue;
+			if (unload) {
+				unload.enabled = enabled && !!this._inference.get()?.unload;
+			}
 		}
 	}
 
@@ -538,7 +546,21 @@ export class ModelPickerWidget extends Disposable {
 		this._configButton = secondaryButton;
 		this._configButton.classList.add('model-picker-section', 'model-picker-config', 'model-picker-config-summary');
 		this._configButton.style.display = 'none';
-		this._register(runOnChange(this._inferenceLabel, () => this._renderLabel()));
+		const hoverDelegate = this._register(createInstantHoverDelegate());
+		this._unloadButton = new Lazy(() => {
+			const button = this._register(new Button(this._domNode!, {
+				...getButtonStyles({ buttonBackground: undefined, buttonForeground: undefined, buttonHoverBackground: undefined, buttonBorder: undefined }),
+				hoverDelegate
+			}));
+			button.element.classList.add('chat-input-picker-split-button', 'model-picker-section', 'model-picker-unload');
+			button.element.appendChild(renderIcon(Codicon.debugDisconnectCompact));
+			this._register(button.onDidClick(e => {
+				e?.stopPropagation();
+				this._inference.get()?.unload?.();
+			}));
+			return button;
+		});
+		this._register(runOnChange(this._inference, () => this._renderLabel()));
 
 		this._badgeIcon = dom.$('span.model-picker-badge');
 		this._updateBadge();
@@ -562,7 +584,7 @@ export class ModelPickerWidget extends Disposable {
 
 		// Managed hover for the combined configuration button
 		this._register(getBaseLayerHoverDelegate().setupManagedHover(
-			getDefaultHoverDelegate('mouse'),
+			hoverDelegate,
 			this._configButton,
 			() => this._configButton?.ariaLabel ?? localize('chat.modelPicker.configTooltip', "Configure Model")
 		));
@@ -1025,15 +1047,34 @@ export class ModelPickerWidget extends Disposable {
 		}
 		dom.reset(this._nameButton, ...nameChildren);
 
+		const inference = this._inference.get();
 		if (this._configButton) {
 			this._configButton.setAttribute('aria-haspopup', 'dialog');
 			// An on-device model's readout is its state and settings, and opens its family's detail page.
 			const localModelReadout = selectedModel && isLocalModelDirectRow(selectedModel)
 				? this._getLocalModels()?.getPresentation()?.getDirectModel(selectedModel, configurationAccess)?.readout
 				: undefined;
-			renderModelConfigurationButton(this._configButton, shownModel, configurationAccess, singleButton || !!comparisonSummary || minimal || compact || noModelsAvailable || pendingAutoModel, routingTier?.label, localModelReadout, this._inferenceLabel.get());
+			renderModelConfigurationButton(this._configButton, shownModel, configurationAccess, singleButton || !!comparisonSummary || minimal || compact || noModelsAvailable || pendingAutoModel, routingTier?.label, localModelReadout, inference?.label);
 		}
 		const configVisible = !!this._configButton && this._configButton.style.display !== 'none';
+		if (configVisible && inference && this._unloadButton) {
+			const button = this._unloadButton.value;
+			button.element.style.display = '';
+			button.enabled = !!inference.unload && !this._domNode.classList.contains('disabled');
+			const label = localize('chat.modelPicker.unload', "Unload {0} from Memory", modelLabel);
+			const description = button.enabled
+				? localize('chat.modelPicker.unloadReload', "The model will reload on the next request.")
+				: localize('chat.modelPicker.unloadIdle', "Only available when the model is idle or sleeping.");
+			button.setAriaLabel(label);
+			button.element.ariaDescription = description;
+			button.setTitle(localize('chat.modelPicker.unloadTooltip', "{0}. {1}", label, description));
+		} else if (this._unloadButton?.rawValue) {
+			const button = this._unloadButton.rawValue;
+			if (button.hasFocus()) {
+				this._nameButton.focus();
+			}
+			button.element.style.display = 'none';
+		}
 		this._domNode.classList.toggle('has-config', configVisible);
 		// Only a name that collapses to its icon becomes the compact square; without an
 		// icon to collapse to, the name keeps its label and stays a regular chip.

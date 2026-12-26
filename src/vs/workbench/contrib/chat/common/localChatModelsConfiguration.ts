@@ -19,8 +19,13 @@ import type { ILanguageModelsProviderGroup } from './languageModelsConfiguration
 export const localChatSecretKey = 'chat.lm.secret.vscodeLocalModels';
 const apiKey = `\${input:${localChatSecretKey}}`;
 
-/** Desktop supplies a lazy status stream for each managed model. */
-export const localChatInferenceLabels = observableValue<ReadonlyMap<string, IObservable<string | undefined>> | undefined>('localChatInferenceLabels', undefined);
+export interface ILocalChatInference {
+	readonly label: string;
+	readonly unload?: () => void;
+}
+
+/** Desktop supplies a lazy status stream and the currently available action for each managed model. */
+export const localChatInference = observableValue<ReadonlyMap<string, IObservable<ILocalChatInference | undefined>> | undefined>('localChatInference', undefined);
 
 export function getLocalChatVariantOptions(model: LocalChatModel, selected: number, contextSize: number, device: ILocalChatDeviceInfo): ISettingInstallationVariants {
 	const ram = (bytes: number) => localize('localChatModels.gib', "{0} GiB", (bytes / ByteSize.GB).toLocaleString(undefined, { maximumFractionDigits: 1 }));
