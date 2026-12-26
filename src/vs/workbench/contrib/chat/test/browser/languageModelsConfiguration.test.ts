@@ -43,23 +43,24 @@ suite('LanguageModelsConfiguration', () => {
 	test('local models register once, refresh the authenticated endpoint and preserve other providers', () => {
 		const unrelated = { name: 'Personal', vendor: 'customendpoint', models: [{ id: 'other' }] };
 		const original = `[\n// Keep this provider\n${JSON.stringify(unrelated)},\n]`;
-		const endpoint = { ids: ['inkling-2-mini'], contextSizes: { 'inkling-2-mini': 131072 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		const endpoint = { ids: ['inkling-2-mini'], modelBits: { 'inkling-2-mini': 4 } as const, contextSizes: { 'inkling-2-mini': 131072 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
 		const first = updateLocalChatModelsConfiguration(original, endpoint);
-		const next = { ...endpoint, ids: ['qwen4-35b-a3b', 'inkling-2-mini'], url: 'http://127.0.0.1:55301/v1/chat/completions' };
+		const next = { ...endpoint, ids: ['qwen4-35b-a3b', 'inkling-2-mini'], modelBits: { 'qwen4-35b-a3b': 6, 'inkling-2-mini': 8 } as const, url: 'http://127.0.0.1:55301/v1/chat/completions' };
 		const updated = updateLocalChatModelsConfiguration(first, next);
 		assert.deepStrictEqual({
 			keepsComment: updated.includes('// Keep this provider'),
+			firstName: parse(first)[1].models[0].name,
 			credentialsInFile: updated.includes(endpoint.apiKey),
 			idempotent: updateLocalChatModelsConfiguration(updated, next) === updated,
 			providers: parse(updated),
 			disabled: parse(updateLocalChatModelsConfiguration(updated, undefined))
 		}, {
-			keepsComment: true, credentialsInFile: false, idempotent: true,
+			keepsComment: true, firstName: 'Inkling 2 Mini · 4-bit', credentialsInFile: false, idempotent: true,
 			providers: [unrelated, {
 				vendor: 'customendpoint', name: 'VS Code Local Models', apiKey: '${input:chat.lm.secret.vscodeLocalModels}',
 				models: [
-					{ id: 'qwen4-35b-a3b', name: 'Qwen 4 35B', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 32768, maxInputTokens: 24576, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'low', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
-					{ id: 'inkling-2-mini', name: 'Inkling 2 Mini', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 131072, maxInputTokens: 122880, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'high' }
+					{ id: 'qwen4-35b-a3b', name: 'Qwen 4 35B · 6-bit', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 32768, maxInputTokens: 24576, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'low', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+					{ id: 'inkling-2-mini', name: 'Inkling 2 Mini · 8-bit', url: next.url, apiType: 'chat-completions', toolCalling: true, vision: false, contextWindow: 131072, maxInputTokens: 122880, maxOutputTokens: 8192, thinking: true, supportsReasoningEffort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'high' }
 				]
 			}],
 			disabled: [unrelated]
@@ -67,7 +68,7 @@ suite('LanguageModelsConfiguration', () => {
 	});
 
 	test('unchecking one installed model preserves the other model and per-model preferences', () => {
-		const endpoint = { ids: ['muse-glimmer-1.5-30b', 'inkling-2-mini'], contextSizes: { 'muse-glimmer-1.5-30b': 65536 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		const endpoint = { ids: ['muse-glimmer-1.5-30b', 'inkling-2-mini'], modelBits: { 'muse-glimmer-1.5-30b': 6, 'inkling-2-mini': 4 } as const, contextSizes: { 'muse-glimmer-1.5-30b': 65536 }, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
 		const settings = { 'muse-glimmer-1.5-30b': { contextSize: 65536 } };
 		const [group] = parse(updateLocalChatModelsConfiguration('[]', endpoint));
 		const onlyInkling = updateLocalChatModelsConfiguration(JSON.stringify([{ ...group, settings }]), { ...endpoint, ids: ['inkling-2-mini'] });
@@ -79,7 +80,7 @@ suite('LanguageModelsConfiguration', () => {
 	});
 
 	test('local models do not overwrite invalid files or similarly named user endpoints', () => {
-		const endpoint = { ids: ['inkling-2-mini'], contextSizes: {}, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
+		const endpoint = { ids: ['inkling-2-mini'], modelBits: { 'inkling-2-mini': 4 } as const, contextSizes: {}, url: 'http://127.0.0.1:55300/v1/chat/completions', apiKey: 'not-for-json' };
 		for (const text of ['[', '{}', '[{"vendor":"customendpoint","name":"VS Code Local Models","models":[]}]']) {
 			assert.throws(() => updateLocalChatModelsConfiguration(text, endpoint));
 		}

@@ -243,7 +243,11 @@ class LocalChatRouter extends Disposable {
 		if (!models.every(model => entries.some(entry => entry?.id === model.id))) {
 			throw new Error(localize('localChatModels.missing', "llama-server did not list the selected models. Install a current build of llama.cpp."));
 		}
-		return { url: `${this.baseUrl}/v1/chat/completions`, apiKey: this.apiKey, ids: models.map(model => model.id), contextSizes };
+		return {
+			url: `${this.baseUrl}/v1/chat/completions`, apiKey: this.apiKey, ids: models.map(model => model.id),
+			modelBits: Object.fromEntries(models.map(({ id, variant }) => [id, variant.bits])),
+			contextSizes
+		};
 	}
 
 	private async request(path: string, signal: AbortSignal, body?: { model: string }): Promise<unknown> {

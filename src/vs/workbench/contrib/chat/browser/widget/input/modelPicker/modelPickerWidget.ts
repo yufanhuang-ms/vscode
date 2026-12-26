@@ -26,7 +26,7 @@ import { LocalModelEnabledSettingId } from '../../../../../../../platform/agentH
 import { ModelRouterEnabledSettingId } from '../../../../../../../platform/agentHost/common/modelRouterConfig.js';
 import { ICommandService } from '../../../../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
-import { localChatModelId } from '../../../../../../../platform/localChatModels/common/localChatModels.js';
+import { getLocalChatModel } from '../../../../../../../platform/localChatModels/common/localChatModels.js';
 import { IOpenerService } from '../../../../../../../platform/opener/common/opener.js';
 import { getManagedSupportUrl, IManagedSettingsService } from '../../../../../../../platform/policy/common/copilotManagedSettings.js';
 import { IProductService } from '../../../../../../../platform/product/common/productService.js';
@@ -156,7 +156,7 @@ export class ModelPickerWidget extends Disposable {
 	private _unloadButton: Lazy<Button> | undefined;
 	private readonly _inference = derived(this, reader => {
 		const model = this._delegate.currentModel.read(reader);
-		const id = model && localChatModelId(model.metadata.byokModelIdentifier ?? model.identifier);
+		const id = model && getLocalChatModel(model.metadata.byokModelIdentifier ?? model.identifier)?.id;
 		if (!id || this._compact?.read(reader) || this._minimal?.read(reader) || this._delegate.comparison?.summary.read(reader) || this._delegate.isSessionLoading?.read(reader)) {
 			return undefined;
 		}
@@ -1037,7 +1037,13 @@ export class ModelPickerWidget extends Disposable {
 					: (name ?? this._getFusionAutoName(models) ?? localize('chat.modelPicker.fusion', "Copilot Fusion"));
 		const showModelLabel = singleButton || ((!comparisonSummary || noModelsAvailable) && (!compact || !modelIcon || noModelsAvailable));
 		if (showModelLabel) {
-			nameChildren.push(dom.$('span.chat-input-picker-label', undefined, modelLabel));
+			// Keep the quantization suffix visible when the toolbar ellipsizes the model name.
+			const localName = !comparisonSummary && shownModel && getLocalChatModel(shownModel.metadata.byokModelIdentifier ?? shownModel.identifier)?.name;
+			if (localName && modelLabel.startsWith(localName) && modelLabel.length > localName.length) {
+				nameChildren.push(dom.$('span.chat-input-picker-label', undefined, localName), dom.$('span.model-picker-quantization', undefined, modelLabel.slice(localName.length)));
+			} else {
+				nameChildren.push(dom.$('span.chat-input-picker-label', undefined, modelLabel));
+			}
 		}
 		if (this._badgeIcon) {
 			nameChildren.push(this._badgeIcon);

@@ -91,7 +91,8 @@ export function updateLocalChatModelsConfiguration(text: string, endpoint: ILoca
 	}
 
 	const models = endpoint ? localChatModels.filter(model => endpoint.ids.includes(model.id)).map(({ id, name, efforts, defaultEffort }) => ({
-		id, name, url: endpoint.url, apiType: 'chat-completions', toolCalling: true, vision: false,
+		id, name: localize('localChatModels.modelName', "{0} · {1}-bit", name, endpoint.modelBits[id]),
+		url: endpoint.url, apiType: 'chat-completions', toolCalling: true, vision: false,
 		...resolveModelTokenLimits({ contextWindow: localChatContextSize(endpoint.contextSizes[id]), maxOutputTokens: 8192 }),
 		thinking: true, supportsReasoningEffort: efforts, defaultReasoningEffort: defaultEffort
 	})) : [];

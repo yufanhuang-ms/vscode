@@ -197,6 +197,21 @@ suite('ModelPickerActionItem', () => {
 		return { configuration, changePolicy };
 	}
 
+	test('a narrow local picker truncates the name but keeps the bit width after it', () => {
+		const original = 'customendpoint/VS Code Local Models/muse-glimmer-1.5-30b';
+		const model = createModel('Muse Glimmer 1.5 · 6-bit');
+		const copy = { identifier: `agent-host-copilotcli:${original}`, metadata: { ...model.metadata, byokModelIdentifier: original } };
+		const { domNode, labelTruncated } = renderPicker(copy, { itemWidth: 100 });
+		const name = domNode.querySelector<HTMLElement>('.model-picker-name')!;
+		const bits = name.querySelector<HTMLElement>('.model-picker-quantization')!;
+		assert.deepStrictEqual({
+			labelTruncated, text: name.textContent, accessible: name.ariaLabel,
+			suffixVisible: bits.offsetWidth > 0 && bits.getBoundingClientRect().right <= name.getBoundingClientRect().right
+		}, {
+			labelTruncated: true, text: 'Muse Glimmer 1.5 · 6-bit', accessible: 'Models, Muse Glimmer 1.5 · 6-bit', suffixVisible: true
+		});
+	});
+
 	test('local inference follows the selected model and preserves its configuration summary', () => {
 		const original = 'customendpoint/VS Code Local Models/inkling-2-mini';
 		const model = createModel('Inkling 2 Mini');

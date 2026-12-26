@@ -100,13 +100,17 @@ export const localChatModelVendor = 'customendpoint';
 export const localChatModelGroup = 'VS Code Local Models';
 
 /** The workbench endpoint and the agent host use the same provider-qualified selection ID. */
-export function localChatModelId(identifier: string): string | undefined {
+export function getLocalChatModel(identifier: string): LocalChatModel | undefined {
 	const prefix = `${localChatModelVendor}/${localChatModelGroup}/`;
 	if (identifier.startsWith(prefix)) {
 		const id = identifier.slice(prefix.length);
-		return localChatModels.find(model => model.id === id)?.id;
+		return localChatModels.find(model => model.id === id);
 	}
 	return undefined;
+}
+
+export function localChatModelId(identifier: string): string | undefined {
+	return getLocalChatModel(identifier)?.id;
 }
 
 export interface ILocalChatDeviceInfo {
@@ -136,6 +140,8 @@ export interface ILocalChatEndpoint {
 	readonly url: string;
 	readonly apiKey: string;
 	readonly ids: readonly string[];
+	/** Bit widths of the verified variants in the router preset, even when unloaded. */
+	readonly modelBits: Readonly<Record<string, ILocalChatVariant['bits']>>;
 	readonly contextSizes: Readonly<Record<string, number>>;
 }
 

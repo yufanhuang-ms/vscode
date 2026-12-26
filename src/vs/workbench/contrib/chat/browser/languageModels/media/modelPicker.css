@@ -65,6 +65,11 @@
 	text-overflow: ellipsis;
 }
 
+.chat-input-picker-item .model-picker-name .model-picker-quantization {
+	flex: none;
+	white-space: pre;
+}
+
 .chat-input-picker-item .action-label.model-picker-split.compact .model-picker-name {
 	flex: 0 0 auto;
 	width: 22px;
