@@ -9,6 +9,7 @@ import { createHash } from 'crypto';
 import { once } from 'events';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
+import { DeferredPromise } from '../../../../base/common/async.js';
 import { bufferToStream, VSBuffer } from '../../../../base/common/buffer.js';
 import { FileAccess } from '../../../../base/common/network.js';
 import { join } from '../../../../base/common/path.js';
@@ -16,15 +17,115 @@ import { URI } from '../../../../base/common/uri.js';
 import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { isAllowedDownloadUrl, ModelDownloader } from '../../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
+import { adaptersFromDxgi, computeLinuxGpuCapacity, parseDxgiProbeOutput } from '../../../agentHost/node/copilot/localModelBridge/shim/gpuMemoryProbe.js';
+import { parseListDevicesOutput } from '../../../agentHost/node/copilot/localModelBridge/shim/servingProfile.js';
 import { TestConfigurationService } from '../../../configuration/test/common/testConfigurationService.js';
 import { INativeEnvironmentService } from '../../../environment/common/environment.js';
 import { NullLogService } from '../../../log/common/log.js';
 import { IRequestService } from '../../../request/common/request.js';
-import { localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
+import { ILocalChatPc, localChatMemoryBudget, localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
+import { localChatServerCandidates, selectLocalChatPc } from '../../node/localChatHardware.js';
 import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus, unloadLocalChatModel } from '../../node/localChatModelsService.js';
 
 suite('Local chat models', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+	const GiB = 1024 ** 3;
+
+	test('server discovery honors explicit paths and ignores relative search paths on Windows and Linux', () => {
+		assert.deepStrictEqual([
+			localChatServerCandidates(' C:\\Apps\\llama-server.exe ', 'win32', { Path: 'D:\\bin' }),
+			localChatServerCandidates('relative/llama-server', 'linux', { PATH: '/bin' }),
+			localChatServerCandidates('', 'win32', { Path: ';.;tools;C:\\Program Files\\llama.cpp;D:\\bin' }),
+			localChatServerCandidates('', 'linux', { PATH: ':.:tools:/opt/bin:/usr/bin' }),
+		], [
+			['C:\\Apps\\llama-server.exe'], [],
+			['C:\\Program Files\\llama.cpp\\llama-server.exe', 'D:\\bin\\llama-server.exe'],
+			['/opt/bin/llama-server', '/usr/bin/llama-server', '/usr/local/bin/llama-server'],
+		]);
+	});
+
+	test('Windows uses one llama-visible discrete GPU, not shared RAM, other cards or duplicate backends', () => {
+		const adapters = adaptersFromDxgi(parseDxgiProbeOutput([
+			`DXGI-ADAPTER\t0\t1\t32902\t1\t0\t0\t0\t0\t${16 * GiB}\t0\t\t1\tIntel Graphics`,
+			`DXGI-ADAPTER\t0\t2\t4318\t2\t0\t0\t${8 * GiB}\t0\t${16 * GiB}\t0\t\t0\tNVIDIA RTX`,
+			`DXGI-ADAPTER\t0\t3\t4098\t3\t0\t0\t${24 * GiB}\t0\t0\t0\t\t0\tAMD Radeon`,
+			'DXGI-END',
+		].join('\r\n'))!);
+		const devices = parseListDevicesOutput('Available devices:\r\nVulkan0: Intel Graphics (16384 MiB, 16000 MiB free)\r\nCUDA0: NVIDIA RTX (8192 MiB, 6144 MiB free)\r\nVulkan1: NVIDIA RTX (8192 MiB, 4096 MiB free)')!;
+		const pc = selectLocalChatPc(16 * GiB, adapters, devices);
+		const model = localChatModels[3];
+		const preset = createLocalChatPreset([{ id: model.id, variant: model.variants[0] }], { [model.id]: 65536 }, pc);
+		assert.deepStrictEqual({
+			budget: localChatMemoryBudget(16 * GiB, pc, 5 * GiB),
+			preset: preset.split('\n').filter(line => !line.startsWith('model = ')),
+		}, {
+			budget: { capacity: 19 * GiB, available: 10 * GiB, gpuBytes: 7 * GiB },
+			preset: ['version = 1', '[*]', 'device = CUDA0', 'n-gpu-layers = auto', 'fit = on', 'fit-target = 1024', 'flash-attn = auto', 'ubatch-size = 256', '[inkling-2-mini]', 'ctx-size = 65536'],
+		});
+	});
+
+	test('Linux DRM VRAM contributes once, an APU and an unidentified device do not increase the RAM budget', () => {
+		const { adapters } = computeLinuxGpuCapacity({
+			arch: 'x64', systemMemoryBytes: 32 * GiB, memTotalBytes: 32 * GiB, nvidia: [],
+			amdCards: [{ card: 'card0', vramTotalBytes: 512 * 1024 ** 2, gttTotalBytes: 16 * GiB }, { card: 'card1', vramTotalBytes: 12 * GiB, gttTotalBytes: undefined }],
+		});
+		const devices = parseListDevicesOutput('Vulkan0: AMD Radeon Graphics (16896 MiB, 10000 MiB free)\nROCm0: AMD Radeon RX (12288 MiB, 9000 MiB free)')!;
+		const select = (list: typeof devices) => selectLocalChatPc(32 * GiB, adapters, list);
+		const profiles = [select(devices), select(devices.slice(0, 1)), selectLocalChatPc(32 * GiB, [], devices), select([])];
+		assert.deepStrictEqual(profiles.map(pc => [pc.gpu?.device, localChatMemoryBudget(32 * GiB, pc).capacity / GiB]), [
+			['ROCm0', 35], ['Vulkan0', 24], ['Vulkan0', 24], [undefined, 24],
+		]);
+	});
+
+	test('CPU-only llama-server ignores native GPUs and uses the same smaller compute batch as its memory estimate', () => {
+		const pc = selectLocalChatPc(32 * GiB, [{ id: 'gpu', vendorId: 0x10DE, description: 'NVIDIA', capacityBytes: 16 * GiB, unifiedMemory: false }], []);
+		const model = localChatModels[1];
+		const variant = model.variants[0];
+		const preset = createLocalChatPreset([{ id: model.id, variant }], {}, pc);
+		assert.deepStrictEqual({
+			placement: preset.split('\n').slice(2, 7),
+			reducedCompute: estimateLocalChatMemory(model, variant, 32768, pc) < estimateLocalChatMemory(model, variant, 32768),
+		}, { placement: ['device = none', 'n-gpu-layers = 0', 'fit = off', 'flash-attn = auto', 'ubatch-size = 256'], reducedCompute: true });
+	});
+
+	test('Linux arm64 memory alone and a software Vulkan renderer do not imply GPU support', () => {
+		const { adapters } = computeLinuxGpuCapacity({ arch: 'arm64', systemMemoryBytes: 32 * GiB, memTotalBytes: 32 * GiB, nvidia: [], amdCards: [] });
+		const software = parseListDevicesOutput('Vulkan0: llvmpipe (LLVM 18) (16384 MiB, 16000 MiB free)')!;
+		assert.deepStrictEqual([selectLocalChatPc(32 * GiB, adapters).gpu, selectLocalChatPc(32 * GiB, adapters, software).gpu], [undefined, undefined]);
+	});
+
+	function pcService(probe: () => Promise<ILocalChatPc>) {
+		const configuration = new TestConfigurationService();
+		store.add(configuration.onDidChangeConfigurationEmitter);
+		return store.add(new class extends LocalChatModelsService {
+			protected override readonly isPc = true;
+			protected override readonly totalBytes = 32 * GiB;
+			protected override async probePcRuntime() { return { binary: 'llama-server', pc: await probe() }; }
+		}(
+			new class extends mock<INativeEnvironmentService>() { override readonly userHome = URI.file(tmpdir()); }(),
+			configuration, new class extends mock<IRequestService>() { }(), new NullLogService()
+		));
+	}
+
+	test('a PC rejects a context above the safe budget and suggests the largest smaller context without changing it', async () => {
+		const service = pcService(async () => selectLocalChatPc(32 * GiB, [], []));
+		const model = localChatModels[1];
+		const sizes = { [model.id]: 131072 };
+		const statuses = await service.configure([model.id], sizes, { [model.id]: model.variants[0].quantization });
+		assert.deepStrictEqual([statuses.map(status => [status.phase, status.suggestedContextSize]), sizes[model.id], await service.getEndpoint()], [
+			[['error', 65536]], 131072, undefined
+		]);
+	});
+
+	test('disabling a model during the PC probe cannot start a late download', async () => {
+		const pending = new DeferredPromise<ILocalChatPc>();
+		const service = pcService(() => pending.p);
+		const model = localChatModels[1];
+		const enable = service.configure([model.id], {}, { [model.id]: model.variants[0].quantization });
+		await service.configure([], {}, {});
+		await pending.complete(selectLocalChatPc(32 * GiB, [], []));
+		assert.deepStrictEqual(await enable, []);
+	});
 
 	test('losing the shared process connection stops the router and its worker and removes the preset', async function () {
 		this.timeout(20000);
@@ -168,6 +269,7 @@ suite('Local chat models', () => {
 		const configuration = new TestConfigurationService();
 		store.add(configuration.onDidChangeConfigurationEmitter);
 		const service = store.add(new class extends LocalChatModelsService {
+			protected override readonly isPc = false;
 			protected override readonly totalBytes = estimateLocalChatMemory(model, variant, 32768) - 1;
 		}(
 			new class extends mock<INativeEnvironmentService>() { override readonly userHome = URI.file(tmpdir()); }(),

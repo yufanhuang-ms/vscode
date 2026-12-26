@@ -9,7 +9,7 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/tes
 import { createTextModel } from '../../../../../editor/test/common/testTextModel.js';
 import { localChatModels } from '../../../../../platform/localChatModels/common/localChatModels.js';
 import { parseLanguageModelsProviderGroups } from '../../browser/languageModelsConfigurationService.js';
-import { canSetUpLocalChatModels, getLocalChatVariantOptions, updateLocalChatModelsConfiguration } from '../../common/localChatModelsConfiguration.js';
+import { applyLocalChatContextSuggestion, canSetUpLocalChatModels, getLocalChatVariantOptions, updateLocalChatModelsConfiguration } from '../../common/localChatModelsConfiguration.js';
 
 suite('LanguageModelsConfiguration', () => {
 	const testDisposables = ensureNoDisposablesAreLeakedInTestSuite();
@@ -27,6 +27,41 @@ suite('LanguageModelsConfiguration', () => {
 		}), [
 			[true, '32 GiB · Fits', false, false], [false, '48 GiB · Fits', true, false], [false, '60 GiB · Too large', false, true]
 		]);
+	});
+
+	test('PC variants show GPU, hybrid and too large with a context suggestion; low free VRAM does not block downloads', () => {
+		const model = localChatModels[0];
+		const gib = 1024 ** 3;
+		const estimates = Object.fromEntries(model.variants.map((variant, index) => [variant.files[0].relativePath, {
+			32768: 16 * gib, 65536: 19 * gib, 131072: [7, 19, 20][index] * gib,
+		}]));
+		const pc = {
+			preview: false, systemReserveBytes: 4 * gib,
+			gpu: { device: 'CUDA0', description: 'NVIDIA RTX', totalBytes: 8 * gib, freeBytes: 2 * gib, reserveMiB: 1024, unifiedMemory: false },
+		};
+		const device = { totalBytes: 16 * gib, availableBytes: 8 * gib, installedFiles: [], estimates, pc };
+		const { options, summary } = getLocalChatVariantOptions(model, 1, 131072, device);
+		assert.deepStrictEqual({
+			options: options.map(option => [option.decoratorRight, option.isDisabled]),
+			recommendation: options[2].description,
+			memory: summary.includes('VRAM: 8 GiB total · 2 GiB available'),
+			pressure: summary.includes('Low available memory'),
+		}, {
+			options: [['7 GiB · GPU', false], ['19 GiB · GPU + CPU', false], ['20 GiB · Too large', true]],
+			recommendation: 'Estimated 20 GiB at 128K context · Too large. Try 64K context.',
+			memory: true, pressure: true,
+		});
+	});
+
+	test('a confirmed smaller context edits only the rejected model and does not overwrite a later user choice', () => {
+		const text = `[
+			// Keep provider comments
+			{"vendor":"customendpoint","name":"VS Code Local Models","apiKey":"\${input:chat.lm.secret.vscodeLocalModels}","models":[],
+			"settings":{"inkling-2-mini":{"contextSize":262144,"reasoningEffort":"low"},"qwen3.8-27b":{"contextSize":262144}}}
+		]`;
+		const updated = applyLocalChatContextSuggestion(text, 'inkling-2-mini', 262144, 65536);
+		assert.strictEqual(updated, text.replace('262144', '65536'));
+		assert.throws(() => applyLocalChatContextSuggestion(updated, 'inkling-2-mini', 262144, 32768), /configuration has changed/);
 	});
 
 	test('first-run Chat disablement allows local model setup, unlike explicit opt-outs and BYOK restrictions', () => {

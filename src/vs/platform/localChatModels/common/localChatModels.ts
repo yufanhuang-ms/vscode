@@ -113,11 +113,44 @@ export function localChatModelId(identifier: string): string | undefined {
 	return getLocalChatModel(identifier)?.id;
 }
 
+export interface ILocalChatGpu {
+	/** Only a device reported by the installed llama-server can be bound in a preset. */
+	readonly device?: string;
+	readonly description: string;
+	readonly unifiedMemory: boolean;
+	readonly totalBytes: number;
+	readonly freeBytes?: number;
+	readonly reserveMiB: number;
+}
+
+export interface ILocalChatPc {
+	readonly gpu?: ILocalChatGpu;
+	readonly systemReserveBytes: number;
+	/** Until a model is enabled, only the OS hardware inventory has been consulted. */
+	readonly preview: boolean;
+}
+
 export interface ILocalChatDeviceInfo {
 	readonly totalBytes: number;
 	readonly availableBytes: number;
+	readonly pc?: ILocalChatPc;
 	readonly installedFiles: readonly string[];
 	readonly estimates: Readonly<Record<string, Readonly<Record<number, number>>>>;
+}
+
+/** Capacity gates downloads. Transient pressure only affects the warning and llama.cpp's load-time fit. */
+export function localChatMemoryBudget(totalBytes: number, pc?: ILocalChatPc, availableBytes = totalBytes) {
+	const gpu = pc?.gpu;
+	const margin = (gpu?.reserveMiB ?? 0) * 1024 ** 2;
+	const gpuBytes = Math.max(0, (gpu?.totalBytes ?? 0) - margin);
+	const ramBytes = Math.max(0, totalBytes - (pc?.systemReserveBytes ?? 0));
+	const capacity = ramBytes + (gpu?.unifiedMemory ? 0 : gpuBytes);
+	const available = Math.min(ramBytes, availableBytes) + (gpu?.unifiedMemory ? 0 : Math.max(0, (gpu?.freeBytes ?? gpu?.totalBytes ?? 0) - margin));
+	return { capacity, available, gpuBytes: Math.min(capacity, gpuBytes) };
+}
+
+export function smallerLocalChatContext(contextSize: number, capacity: number, estimate: (size: number) => number): number | undefined {
+	return localChatContextSizes.findLast(size => size < contextSize && estimate(size) <= capacity);
 }
 
 export interface ILocalChatModelStatus {
@@ -126,6 +159,7 @@ export interface ILocalChatModelStatus {
 	readonly phase: 'downloading' | 'verifying' | 'starting' | 'available' | 'error' | 'off';
 	readonly percent?: number;
 	readonly error?: string;
+	readonly suggestedContextSize?: number;
 }
 
 export type LocalChatInferenceStatus =

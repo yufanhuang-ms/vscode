@@ -10,7 +10,8 @@ import { VSBuffer } from '../../../../base/common/buffer.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { equals as objectsEqual } from '../../../../base/common/objects.js';
-import { derived, derivedOpts, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
+import { derived, derivedOpts, observableFromEvent, observableSignal, observableValue } from '../../../../base/common/observable.js';
+import { isLinux, isWindows } from '../../../../base/common/platform.js';
 import { localize } from '../../../../nls.js';
 import { getLocalModelSafetyDisclosure, LocalModelLlamaServerPathSettingId } from '../../../../platform/agentHost/common/localModel.js';
 import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
@@ -20,7 +21,7 @@ import { IContextKeyService } from '../../../../platform/contextkey/common/conte
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { registerSharedProcessRemoteService } from '../../../../platform/ipc/electron-browser/services.js';
 import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
-import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IProgressService } from '../../../../platform/progress/common/progress.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
@@ -34,7 +35,7 @@ import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.
 import { settingInstallations } from '../../preferences/common/preferences.js';
 import { ensureChatExtensionEnabled } from '../browser/chatManagement/chatModelSetup.js';
 import { ILanguageModelsConfigurationService } from '../common/languageModelsConfiguration.js';
-import { canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInference, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
+import { applyLocalChatContextSuggestion, canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInference, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
 
 registerSharedProcessRemoteService(ILocalChatModelsService, 'localChatModels');
 
@@ -45,7 +46,7 @@ const settings: IConfigurationNode = {
 	properties: Object.fromEntries(localChatModels.map((model, order) => [model.setting, {
 		type: 'boolean', default: false, order, scope: ConfigurationScope.APPLICATION, ignoreSync: true,
 		tags: ['usesOnlineServices'],
-		markdownDescription: localize('localChatModels.description', "Enable {0} in Chat with llama.cpp (`#{1}#`). While enabled, selecting a variant downloads it from Hugging Face to `~/.models`. Switching variants or disabling the model keeps its files. {2}", model.name, LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
+		markdownDescription: localize('localChatModels.description', "Enable {0} in Chat with llama.cpp (`#{1}#`). On Windows and Linux, VS Code also searches PATH and uses one GPU with CPU fallback. While enabled, selecting a variant downloads it from Hugging Face to `~/.models`. Switching variants or disabling the model keeps its files. {2}", model.name, LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
 	}]))
 };
 
@@ -91,9 +92,11 @@ class LocalChatModelsContribution extends Disposable {
 	private quantizations: Record<string, string> = {};
 	private contextSizes: Record<string, number> = {};
 	private registered = false;
+	private readonly hardwareChanged = observableSignal(this);
 
 	// All visible model rows share one memory sample. Stop sampling when the Settings rows are recycled.
 	private readonly deviceMonitor = derived(this, reader => {
+		this.hardwareChanged.read(reader);
 		const lifetime = reader.store;
 		let reportedError = false;
 		const scheduler = lifetime.add(new RunOnceScheduler(async () => {
@@ -199,6 +202,9 @@ class LocalChatModelsContribution extends Disposable {
 				return;
 			}
 			this.showStatus(status);
+			if (status.suggestedContextSize && status.error) {
+				this.offerSmallerContext(status.id, status.suggestedContextSize, status.error);
+			}
 			if (status.phase === 'available' || status.phase === 'error') {
 				this.syncConfiguration();
 			}
@@ -292,6 +298,9 @@ class LocalChatModelsContribution extends Disposable {
 		if (this.selected !== selected) {
 			return;
 		}
+		if (isWindows || isLinux) {
+			this.hardwareChanged.trigger(undefined);
+		}
 		for (const status of statuses) {
 			if (selected.includes(status.id)) {
 				this.showStatus(status);
@@ -318,6 +327,27 @@ class LocalChatModelsContribution extends Disposable {
 			}
 			state.set({ text: getStatusText(status), ready: false, disabled: false }, undefined);
 		}
+	}
+
+	private offerSmallerContext(id: string, suggested: number, error: string): void {
+		const previous = this.contextSizes[id];
+		const quantization = this.quantizations[id];
+		const model = localChatModels.find(model => model.id === id)!;
+		this.notifications.prompt(Severity.Warning, localize('localChatModels.contextWarning', "{0}: {1}", model.name, error), [{
+			label: localize('localChatModels.useContext', "Use {0}K Context", suggested / 1024),
+			run: () => this.queue.queue(async () => {
+				const resource = this.models.configurationFile;
+				const file = await this.files.readFile(resource);
+				if (this._store.isDisposed || !this.canSetUp() || this.quantizations[id] !== quantization || this.contextSizes[id] !== previous) {
+					throw new Error(localize('localChatModels.selectionChanged', "The local model selection has changed. Check the current selection before retrying."));
+				}
+				if (this.textFiles.isDirty(resource)) {
+					throw new Error(localize('localChatModels.dirty', "Save chatLanguageModels.json and toggle the local model to retry."));
+				}
+				const updated = applyLocalChatContextSuggestion(file.value.toString(), id, previous, suggested);
+				await this.files.writeFile(resource, VSBuffer.fromString(updated), { etag: file.etag, mtime: file.mtime });
+			}).catch(error => this.notifications.error(error))
+		}]);
 	}
 
 	private syncConfiguration(): void {
