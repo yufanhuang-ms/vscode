@@ -156,7 +156,8 @@ export function smallerLocalChatContext(contextSize: number, capacity: number, e
 export interface ILocalChatModelStatus {
 	readonly id: string;
 	readonly quantization?: string;
-	readonly phase: 'downloading' | 'verifying' | 'starting' | 'available' | 'error' | 'off';
+	readonly phase: 'installingRuntime' | 'downloading' | 'verifying' | 'starting' | 'available' | 'error' | 'off';
+	readonly runtimeBuild?: number;
 	readonly percent?: number;
 	readonly error?: string;
 	readonly suggestedContextSize?: number;

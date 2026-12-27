@@ -1983,7 +1983,7 @@ configurationRegistry.registerConfiguration({
 		},
 		[LocalModelLlamaServerPathSettingId]: {
 			type: 'string',
-			markdownDescription: nls.localize('chat.copilot.localModel.llamaServerPath', "Absolute path to a `llama-server` executable for on-device models. VS Code doesn't install llama.cpp: install a build that supports your model, then set this to its `llama-server`."),
+			markdownDescription: nls.localize('chat.copilot.localModel.llamaServerPath', "Absolute path to a `llama-server` executable for on-device models. Set this to use your own llama.cpp build. This overrides automatic installation for desktop Local Models. Copilot Agent Host on-device models require an explicit path."),
 			default: '',
 			scope: ConfigurationScope.MACHINE,
 			tags: ['experimental', 'advanced'],

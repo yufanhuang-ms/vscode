@@ -10,7 +10,7 @@ import { LocalModelLlamaServerPathSettingId } from '../../agentHost/common/local
 import { LLAMA_SERVER_HELP_OUTPUT_CAP_BYTES, LLAMA_SERVER_PROBE_TIMEOUT_MS } from '../../agentHost/node/copilot/localModelBridge/shim/constants.js';
 import { LLAMA_DEFAULT_UBATCH } from '../../agentHost/node/copilot/localModelBridge/shim/gguf.js';
 import { type IGpuAdapter, NVIDIA_VENDOR_ID } from '../../agentHost/node/copilot/localModelBridge/shim/gpuMemoryProbe.js';
-import { buildProbeEnvironment, parseLlamaServerHelp } from '../../agentHost/node/copilot/localModelBridge/shim/llamaCppRuntime.js';
+import { buildProbeEnvironment, parseLlamaServerHelp, parseLlamaServerVersion } from '../../agentHost/node/copilot/localModelBridge/shim/llamaCppRuntime.js';
 import type { IProcessRunner } from '../../agentHost/node/copilot/localModelBridge/shim/processRunner.js';
 import { type ILlamaDevice, systemMemoryReserveBytes } from '../../agentHost/node/copilot/localModelBridge/shim/servingProfile.js';
 import { type ILocalChatGpu, type ILocalChatPc } from '../common/localChatModels.js';
@@ -19,11 +19,21 @@ const MiB = 1024 ** 2;
 const GiB = 1024 * MiB;
 
 /** Check the router and fit options before committing to a multi-gigabyte download. */
-export async function checkLocalChatServer(binary: string, tempDir: string, runner: IProcessRunner, signal: AbortSignal): Promise<void> {
-	const result = await runner.run(binary, ['--help'], {
+export async function checkLocalChatServer(binary: string, tempDir: string, runner: IProcessRunner, signal: AbortSignal, required?: { build: number; exact: boolean }): Promise<void> {
+	const options = {
 		cwd: tempDir, env: buildProbeEnvironment(process.platform, process.env, dirname(binary), tempDir),
 		timeoutMs: LLAMA_SERVER_PROBE_TIMEOUT_MS, maxOutputBytes: LLAMA_SERVER_HELP_OUTPUT_CAP_BYTES, signal
-	});
+	};
+	if (required) {
+		const version = await runner.run(binary, ['--version'], options);
+		signal.throwIfAborted();
+		const actual = parseLlamaServerVersion(`${version.stdout}\n${version.stderr}`)?.build;
+		if (version.exitCode !== 0 || actual === undefined || (required.exact ? actual !== required.build : actual < required.build)) {
+			throw new Error(localize('localChatModels.wrongBuild', "Could not verify llama.cpp build b{0}.", required.build));
+		}
+	}
+	const result = await runner.run(binary, ['--help'], options);
+	signal.throwIfAborted();
 	if (result.exitCode !== 0) {
 		throw new Error(localize('localChatModels.probeFailed', "Could not run llama-server. Check {0} and your llama.cpp installation.", LocalModelLlamaServerPathSettingId));
 	}
@@ -66,7 +76,7 @@ export function localChatServerCandidates(configured: string | undefined, platfo
 	return [...new Set(directories.filter(absolute).map(directory => path.join(directory, windows ? 'llama-server.exe' : 'llama-server')))];
 }
 
-export async function resolveServerPath(configured: string | undefined): Promise<string> {
+export async function resolveServerPath(configured: string | undefined): Promise<string | undefined> {
 	for (const candidate of localChatServerCandidates(configured, process.platform, process.env)) {
 		try {
 			await fs.access(candidate, constants.X_OK);
@@ -80,7 +90,10 @@ export async function resolveServerPath(configured: string | undefined): Promise
 			}
 		}
 	}
-	throw new Error(localize('localChatModels.path', "Install llama.cpp and set {0} to the absolute path of llama-server.", LocalModelLlamaServerPathSettingId));
+	if (configured?.trim()) {
+		throw new Error(localize('localChatModels.path', "Set {0} to the absolute path of an existing llama-server executable.", LocalModelLlamaServerPathSettingId));
+	}
+	return undefined;
 }
 
 function matchAdapter(device: ILlamaDevice, adapters: readonly IGpuAdapter[]): IGpuAdapter | undefined {

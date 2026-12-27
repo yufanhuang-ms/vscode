@@ -8,7 +8,7 @@ import { randomInt, randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { totalmem } from 'os';
 import { RunOnceScheduler, Sequencer, SequencerByKey, timeout } from '../../../base/common/async.js';
-import { abortOnDispose } from '../../../base/common/cancellation.js';
+import { abortOnDispose, CancellationToken, cancelOnDispose } from '../../../base/common/cancellation.js';
 import { toErrorMessage } from '../../../base/common/errorMessage.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, DisposableMap, DisposableSet, DisposableStore, MutableDisposable, toDisposable } from '../../../base/common/lifecycle.js';
@@ -32,7 +32,8 @@ import { INativeEnvironmentService } from '../../environment/common/environment.
 import { ILogService } from '../../log/common/log.js';
 import { IRequestService } from '../../request/common/request.js';
 import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatPc, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, localChatMemoryBudget, LocalChatModel, localChatModels, smallerLocalChatContext, variantDownloadBytes } from '../common/localChatModels.js';
-import { checkLocalChatServer, localChatPcPreset, localChatUbatch, resolveServerPath, selectLocalChatPc } from './localChatHardware.js';
+import { localChatPcPreset, localChatUbatch, selectLocalChatPc } from './localChatHardware.js';
+import { prepareLocalChatRuntime } from './localChatRuntime.js';
 
 // Architecture metadata from the pinned GGUF headers, available before downloading any weights.
 const memoryProfiles: Record<LocalChatModel['id'], IGgufModelMetadata> = {
@@ -293,6 +294,11 @@ class LocalChatRouter extends Disposable {
 	}
 }
 
+interface ILocalChatRuntime {
+	readonly binary: string;
+	readonly pc?: ILocalChatPc;
+}
+
 export class LocalChatModelsService extends Disposable implements ILocalChatModelsService {
 	declare readonly _serviceBrand: undefined;
 	protected readonly totalBytes = collectAgentHostResources().memoryBytes ?? totalmem();
@@ -300,7 +306,9 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	private readonly runner = new NodeProcessRunner();
 	private readonly probeSignal = abortOnDispose(this._store);
 	private adapters: Promise<readonly IGpuAdapter[]> | undefined;
-	private pcRuntime: { binary: string; pc: ILocalChatPc } | undefined;
+	private readonly runtimeLifetime = this._register(new DisposableStore());
+	private runtimeSetup: Promise<ILocalChatRuntime> | undefined;
+	private runtime: ILocalChatRuntime | undefined;
 	private configurationVersion = 0;
 	private lastConfiguration: { ids: readonly string[]; contextSizes: Readonly<Record<string, number>>; quantizations: Readonly<Record<string, string>> } | undefined;
 	private readonly change = this._register(new Emitter<ILocalChatModelStatus>());
@@ -315,6 +323,7 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	private readonly requested = new Map<string, ILocalChatVariant>();
 	private readonly staleLocks = new Set<string>();
 	private readonly downloader: ModelDownloader;
+	private readonly http: RequestServiceHttpClient;
 	private readonly home: string;
 	private readonly router = this._register(new MutableDisposable<LocalChatRouter>());
 	private endpoint: ILocalChatEndpoint | undefined;
@@ -328,12 +337,12 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	) {
 		super();
 		this.home = join(environment.userHome.fsPath, '.models');
-		this.downloader = new ModelDownloader({ http: new RequestServiceHttpClient(requestService), log, isAllowedUrl: isLocalChatModelUrl });
+		this.http = new RequestServiceHttpClient(requestService);
+		this.downloader = new ModelDownloader({ http: this.http, log, isAllowedUrl: isLocalChatModelUrl });
 		this._register(configuration.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(LocalModelLlamaServerPathSettingId) && this.lastConfiguration?.ids.length) {
 				this.stopRouter();
-				this.pcRuntime = undefined;
-				this.adapters = undefined;
+				this.clearRuntime();
 				for (const id of this.verified.keys()) {
 					this.update({ id, phase: 'starting' });
 				}
@@ -400,9 +409,29 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		return runtime.listDevices(binary, this.probeSignal);
 	}
 
-	protected async probePcRuntime(): Promise<{ binary: string; pc: ILocalChatPc }> {
-		const binary = await resolveServerPath(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId));
-		await checkLocalChatServer(binary, this.environment.tmpDir.fsPath, this.runner, this.probeSignal);
+	private clearRuntime(): void {
+		this.runtimeLifetime.clear();
+		this.runtimeSetup = undefined;
+		this.runtime = undefined;
+		this.adapters = undefined;
+	}
+
+	protected async prepareRuntime(token: CancellationToken): Promise<ILocalChatRuntime> {
+		const binary = await prepareLocalChatRuntime(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId), {
+			root: join(this.environment.userDataPath, 'llama.cpp'),
+			tempDir: this.environment.tmpDir.fsPath,
+			http: this.http, runner: this.runner, log: this.log,
+			onInstall: (runtimeBuild, percent) => {
+				if (!token.isCancellationRequested) {
+					for (const id of this.lastConfiguration?.ids ?? []) {
+						this.update({ id, phase: 'installingRuntime', runtimeBuild, percent });
+					}
+				}
+			}
+		}, token);
+		if (!this.isPc) {
+			return { binary };
+		}
 		const [adapters, devices] = await Promise.all([this.getAdapters(), this.listDevices(binary)]);
 		if (!devices) {
 			throw new Error(localize('localChatModels.devicesFailed', "Could not list llama-server devices. Check your llama.cpp build and GPU drivers."));
@@ -415,8 +444,8 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 			return undefined;
 		}
 		// Opening Settings alone must not execute an installed or configured llama-server.
-		const runtime = this.pcRuntime;
-		if (!runtime) {
+		const runtime = this.runtime;
+		if (!runtime?.pc) {
 			return selectLocalChatPc(this.totalBytes, await this.getAdapters());
 		}
 		const { gpu } = runtime.pc;
@@ -459,25 +488,31 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		const version = ++this.configurationVersion;
 		this.lastConfiguration = { ids, contextSizes, quantizations };
 		let runtimeError: string | undefined;
-		if (!ids.length) {
-			this.pcRuntime = undefined;
-			this.adapters = undefined;
-		} else if (this.isPc && !this.pcRuntime) {
+		const needsRuntime = localChatModels.some(model => ids.includes(model.id) && model.variants.some(variant =>
+			variant.quantization === quantizations[model.id] && (this.isPc || estimateLocalChatMemory(model, variant, contextSizes[model.id]) <= this.totalBytes)));
+		if (!needsRuntime) {
+			this.clearRuntime();
+		} else if (!this.runtime) {
 			try {
-				const runtime = await this.probePcRuntime();
+				if (!this.runtimeSetup) {
+					const token = cancelOnDispose(this.runtimeLifetime);
+					this.runtimeSetup = this.transfers.queue('llama.cpp', () => this.prepareRuntime(token));
+				}
+				const runtime = await this.runtimeSetup;
 				if (version !== this.configurationVersion || this._store.isDisposed) {
 					return [...this.statuses.values()];
 				}
-				this.pcRuntime = runtime;
+				this.runtime = runtime;
 			} catch (error) {
 				if (version !== this.configurationVersion || this._store.isDisposed) {
 					return [...this.statuses.values()];
 				}
-				this.log.error('[LocalChatModels] Runtime probe failed', error);
+				this.clearRuntime();
+				this.log.error('[LocalChatModels] Runtime setup failed', error);
 				runtimeError = toErrorMessage(error);
 			}
 		}
-		const pc = this.pcRuntime?.pc;
+		const pc = this.runtime?.pc;
 		const { capacity } = localChatMemoryBudget(this.totalBytes, pc);
 		let refresh = !this.router.value && this.verified.size > 0;
 		for (const model of localChatModels) {
@@ -595,18 +630,18 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 
 	private refreshRouter(): Promise<void> {
 		return this.routerQueue.queue(async () => {
-			if (this._store.isDisposed || !this.verified.size || (this.isPc && !this.pcRuntime)) {
+			if (this._store.isDisposed || !this.verified.size || !this.runtime) {
 				this.stopRouter();
 				return;
 			}
 			const router: LocalChatRouter = this.router.value ??= new LocalChatRouter(this.home, this.environment.tmpDir.fsPath, this.log, error => this.failRouter(router, error));
 			try {
-				const binary = this.pcRuntime?.binary ?? await resolveServerPath(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId));
+				const { binary, pc } = this.runtime;
 				const models = Array.from(this.verified, ([id, variant]) => ({ id, variant }));
 				if (this.router.value !== router || !models.length) {
 					return;
 				}
-				const endpoint = await router.serve(binary, models, this.contextSizes, this.pcRuntime?.pc);
+				const endpoint = await router.serve(binary, models, this.contextSizes, pc);
 				if (this.router.value === router) {
 					const ids = models.filter(({ id, variant }) => this.verified.get(id) === variant).map(model => model.id);
 					this.endpoint = { ...endpoint, ids };

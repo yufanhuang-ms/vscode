@@ -11,9 +11,11 @@ import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { DeferredPromise } from '../../../../base/common/async.js';
 import { bufferToStream, VSBuffer } from '../../../../base/common/buffer.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { FileAccess } from '../../../../base/common/network.js';
-import { join } from '../../../../base/common/path.js';
+import { dirname, join } from '../../../../base/common/path.js';
 import { URI } from '../../../../base/common/uri.js';
+import { zip } from '../../../../base/node/zip.js';
 import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { isAllowedDownloadUrl, ModelDownloader } from '../../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
@@ -24,8 +26,9 @@ import { INativeEnvironmentService } from '../../../environment/common/environme
 import { NullLogService } from '../../../log/common/log.js';
 import { IRequestService } from '../../../request/common/request.js';
 import { ILocalChatPc, localChatMemoryBudget, localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
-import { localChatServerCandidates, selectLocalChatPc } from '../../node/localChatHardware.js';
+import { checkLocalChatServer, localChatServerCandidates, selectLocalChatPc } from '../../node/localChatHardware.js';
 import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus, unloadLocalChatModel } from '../../node/localChatModelsService.js';
+import { installLocalChatRuntime, localChatRuntimePackage, prepareLocalChatRuntime } from '../../node/localChatRuntime.js';
 
 suite('Local chat models', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -42,6 +45,116 @@ suite('Local chat models', () => {
 			['C:\\Program Files\\llama.cpp\\llama-server.exe', 'D:\\bin\\llama-server.exe'],
 			['/opt/bin/llama-server', '/usr/bin/llama-server', '/usr/local/bin/llama-server'],
 		]);
+	});
+
+	suite('llama.cpp installation', () => {
+		let root: string;
+		let requests: string[];
+		let archive: Buffer;
+		let redirect: string;
+
+		setup(async () => {
+			root = await fs.mkdtemp(join(tmpdir(), 'vscode-llama-'));
+			requests = [];
+			redirect = 'https://release-assets.githubusercontent.com/test';
+		});
+
+		teardown(async () => {
+			await fs.rm(root, { recursive: true, force: true });
+		});
+
+		function options() {
+			return {
+				root, tempDir: root, log: new NullLogService(), onInstall() { },
+				http: {
+					async request({ url }: { url: string }) {
+						requests.push(url);
+						const initial = url.startsWith('https://github.com/');
+						return {
+							status: initial ? 302 : 200, headers: { location: initial ? redirect : undefined },
+							body: bufferToStream(initial ? VSBuffer.alloc(0) : VSBuffer.wrap(archive)), abort() { }
+						};
+					}
+				},
+				runner: {
+					async run(binary: string, args: readonly string[]) {
+						const version = await fs.readFile(binary, 'utf8');
+						const stdout = args[0] === '--version' ? `version: test (build ${version})`
+							: '--models-dir --models-preset --models-max --device --n-gpu-layers --fit --fit-target --flash-attn --ubatch-size';
+						return { exitCode: 0, stdout, stderr: '', timedOut: false, aborted: false, truncated: false, signal: undefined };
+					}
+				}
+			};
+		}
+
+		function install(build: number, suffix = 'win-vulkan-x64.zip') {
+			return installLocalChatRuntime({
+				build, relativePath: `llama-b${build}-bin-${suffix}`, sizeBytes: archive.length,
+				sha256: createHash('sha256').update(archive).digest('hex')
+			}, options(), CancellationToken.None);
+		}
+
+		test('selects native archives without substituting cross-architecture or glibc binaries', () => {
+			const targets = ['darwin', 'linux', 'win32'] as const;
+			assert.deepStrictEqual([
+				...targets.flatMap(platform => ['x64', 'arm64'].map(arch => localChatRuntimePackage(platform, arch)?.relativePath.split('-bin-')[1])),
+				localChatRuntimePackage('linux', 'arm64', 'musl'), localChatRuntimePackage('win32', 'ia32')
+			], [undefined, 'macos-arm64.tar.gz', 'ubuntu-vulkan-x64.tar.gz', 'ubuntu-vulkan-arm64.tar.gz', 'win-vulkan-x64.zip', 'win-vulkan-arm64.zip', undefined, undefined]);
+		});
+
+		test('an explicit server is never replaced or bypassed by an automatic download', async () => {
+			const path = join(root, 'server');
+			await assert.rejects(prepareLocalChatRuntime(path, options(), CancellationToken.None), /absolute path/);
+			await fs.writeFile(path, '123', { mode: 0o755 });
+			const checkDiscovered = (build: number) => checkLocalChatServer(path, root, options().runner, new AbortController().signal, { build, exact: false });
+			await assert.rejects(checkDiscovered(124), /verify llama.cpp build b124/);
+			await checkDiscovered(122);
+			assert.deepStrictEqual([await prepareLocalChatRuntime(path, options(), CancellationToken.None), requests], [path, []]);
+		});
+
+		test('reuses the pinned ZIP offline and does not replace a working build on failed upgrade', async () => {
+			const zipPath = join(root, 'fixture.zip');
+			archive = await fs.readFile(await zip(zipPath, [{ path: 'llama-server.exe', contents: '123' }, { path: 'llama.dll', contents: 'dll' }]));
+			const previous = await install(123);
+			await assert.rejects(install(124), /verify llama.cpp build b124/);
+			const reused = await install(123);
+			archive = await fs.readFile(await zip(zipPath, [{ path: 'llama-server.exe', contents: '124' }]));
+			const upgraded = await install(124);
+			assert.deepStrictEqual({
+				reused: previous === reused, requests: requests.length,
+				dll: await fs.readFile(join(dirname(previous), 'llama.dll'), 'utf8'),
+				versions: await Promise.all([previous, upgraded].map(path => fs.readFile(path, 'utf8'))),
+				staging: (await fs.readdir(root)).filter(name => name.startsWith('.install-'))
+			}, { reused: true, requests: 6, dll: 'dll', versions: ['123', '124'], staging: [] });
+		});
+
+		test('blocks foreign redirects and corrupt archives before executing a probe', async () => {
+			archive = Buffer.from('corrupt');
+			redirect = 'https://release-assets.githubusercontent.com.example.org/test';
+			await assert.rejects(install(123), /urlPolicy/);
+			assert.deepStrictEqual(requests, ['https://github.com/ggml-org/llama.cpp/releases/download/b123/llama-b123-bin-win-vulkan-x64.zip']);
+			redirect = 'https://release-assets.githubusercontent.com/test';
+			const asset = localChatRuntimePackage('darwin', 'arm64')!;
+			await assert.rejects(installLocalChatRuntime({ ...asset, sizeBytes: archive.length }, options(), CancellationToken.None), /integrity/);
+		});
+
+		test('extracts executable permissions and sibling library chains from a POSIX release', async function () {
+			if (process.platform === 'win32') {
+				this.skip();
+			}
+			const tar = await import('tar');
+			const dir = join(root, 'llama-b123');
+			await fs.mkdir(dir);
+			await fs.writeFile(join(dir, 'llama-server'), '123', { mode: 0o755 });
+			await fs.writeFile(join(dir, 'libllama.so.1.2'), 'library');
+			await fs.symlink('libllama.so.1.2', join(dir, 'libllama.so.1'));
+			await fs.symlink('libllama.so.1', join(dir, 'libllama.so'));
+			const file = join(root, 'fixture.tar.gz');
+			await tar.c({ cwd: root, file, gzip: true }, ['llama-b123']);
+			archive = await fs.readFile(file);
+			const binary = await install(123, 'ubuntu-vulkan-arm64.tar.gz');
+			assert.deepStrictEqual([(await fs.stat(binary)).mode & 0o100, await fs.readFile(join(dirname(binary), 'libllama.so'), 'utf8')], [0o100, 'library']);
+		});
 	});
 
 	test('Windows uses one llama-visible discrete GPU, not shared RAM, other cards or duplicate backends', () => {
@@ -94,13 +207,13 @@ suite('Local chat models', () => {
 		assert.deepStrictEqual([selectLocalChatPc(32 * GiB, adapters).gpu, selectLocalChatPc(32 * GiB, adapters, software).gpu], [undefined, undefined]);
 	});
 
-	function pcService(probe: () => Promise<ILocalChatPc>) {
+	function pcService(probe: (token: CancellationToken) => Promise<ILocalChatPc>) {
 		const configuration = new TestConfigurationService();
 		store.add(configuration.onDidChangeConfigurationEmitter);
 		return store.add(new class extends LocalChatModelsService {
 			protected override readonly isPc = true;
 			protected override readonly totalBytes = 32 * GiB;
-			protected override async probePcRuntime() { return { binary: 'llama-server', pc: await probe() }; }
+			protected override async prepareRuntime(token: CancellationToken) { return { binary: 'llama-server', pc: await probe(token) }; }
 		}(
 			new class extends mock<INativeEnvironmentService>() { override readonly userHome = URI.file(tmpdir()); }(),
 			configuration, new class extends mock<IRequestService>() { }(), new NullLogService()
@@ -117,14 +230,22 @@ suite('Local chat models', () => {
 		]);
 	});
 
-	test('disabling a model during the PC probe cannot start a late download', async () => {
+	test('concurrent enables share runtime preparation and disabling cancels it without a late model download', async () => {
 		const pending = new DeferredPromise<ILocalChatPc>();
-		const service = pcService(() => pending.p);
+		const started = new DeferredPromise<void>();
+		const probes: CancellationToken[] = [];
+		const service = pcService(token => {
+			probes.push(token);
+			started.complete();
+			return pending.p;
+		});
 		const model = localChatModels[1];
 		const enable = service.configure([model.id], {}, { [model.id]: model.variants[0].quantization });
+		await started.p;
+		const second = service.configure([model.id], {}, { [model.id]: model.variants[0].quantization });
 		await service.configure([], {}, {});
 		await pending.complete(selectLocalChatPc(32 * GiB, [], []));
-		assert.deepStrictEqual(await enable, []);
+		assert.deepStrictEqual([await enable, await second, probes.map(token => token.isCancellationRequested)], [[], [], [true]]);
 	});
 
 	test('losing the shared process connection stops the router and its worker and removes the preset', async function () {

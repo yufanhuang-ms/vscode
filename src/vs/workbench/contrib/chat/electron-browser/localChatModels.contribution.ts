@@ -46,7 +46,7 @@ const settings: IConfigurationNode = {
 	properties: Object.fromEntries(localChatModels.map((model, order) => [model.setting, {
 		type: 'boolean', default: false, order, scope: ConfigurationScope.APPLICATION, ignoreSync: true,
 		tags: ['usesOnlineServices'],
-		markdownDescription: localize('localChatModels.description', "Enable {0} in Chat with llama.cpp (`#{1}#`). On Windows and Linux, VS Code also searches PATH and uses one GPU with CPU fallback. While enabled, selecting a variant downloads it from Hugging Face to `~/.models`. Switching variants or disabling the model keeps its files. {2}", model.name, LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
+		markdownDescription: localize('localChatModels.description', "Enable {0} in Chat. VS Code uses `#{1}#` or a compatible local llama.cpp installation. Otherwise, it downloads and updates a verified build from GitHub on Apple silicon, Windows and Linux (glibc, x64 or Arm64). Models download from Hugging Face to `~/.models`. Switching variants or disabling the model keeps its files. {2}", model.name, LocalModelLlamaServerPathSettingId, getLocalModelSafetyDisclosure())
 	}]))
 };
 
@@ -72,6 +72,9 @@ function inferenceLabel(status: LocalChatInferenceStatus): string {
 
 function getStatusText(status: ILocalChatModelStatus): string {
 	switch (status.phase) {
+		case 'installingRuntime': return status.percent === undefined
+			? localize('localChatModels.installRuntime', "Installing llama.cpp b{0}…", status.runtimeBuild)
+			: localize('localChatModels.downloadRuntime', "Downloading llama.cpp b{0} · {1}%", status.runtimeBuild, status.percent);
 		case 'downloading': return localize('localChatModels.downloading', "Downloading {0}%", status.percent);
 		case 'verifying': return localize('localChatModels.verifying', "Verifying {0}%", status.percent);
 		case 'starting':
