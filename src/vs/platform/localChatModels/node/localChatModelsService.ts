@@ -31,9 +31,9 @@ import { IConfigurationService } from '../../configuration/common/configuration.
 import { INativeEnvironmentService } from '../../environment/common/environment.js';
 import { ILogService } from '../../log/common/log.js';
 import { IRequestService } from '../../request/common/request.js';
-import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatPc, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, localChatMemoryBudget, LocalChatModel, localChatModels, smallerLocalChatContext, variantDownloadBytes } from '../common/localChatModels.js';
+import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatEndpoint, ILocalChatModelsService, ILocalChatModelStatus, ILocalChatPc, ILocalChatVariant, localChatContextSize, localChatContextSizes, LocalChatInferenceStatus, localChatMemoryBudget, LocalChatModel, localChatModels, LocalChatRuntimeStatus, smallerLocalChatContext, variantDownloadBytes } from '../common/localChatModels.js';
 import { localChatPcPreset, localChatUbatch, selectLocalChatPc } from './localChatHardware.js';
-import { prepareLocalChatRuntime } from './localChatRuntime.js';
+import { inspectLocalChatRuntime, managedRuntimeBuild, prepareLocalChatRuntime } from './localChatRuntime.js';
 
 // Architecture metadata from the pinned GGUF headers, available before downloading any weights.
 const memoryProfiles: Record<LocalChatModel['id'], IGgufModelMetadata> = {
@@ -296,6 +296,7 @@ class LocalChatRouter extends Disposable {
 
 interface ILocalChatRuntime {
 	readonly binary: string;
+	readonly build?: number;
 	readonly pc?: ILocalChatPc;
 }
 
@@ -307,6 +308,8 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 	private readonly probeSignal = abortOnDispose(this._store);
 	private adapters: Promise<readonly IGpuAdapter[]> | undefined;
 	private readonly runtimeLifetime = this._register(new DisposableStore());
+	private readonly runtimeChange = this._register(new Emitter<void>());
+	private runtimeStatus: LocalChatRuntimeStatus | undefined;
 	private runtimeSetup: Promise<ILocalChatRuntime> | undefined;
 	private runtime: ILocalChatRuntime | undefined;
 	private configurationVersion = 0;
@@ -340,9 +343,12 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		this.http = new RequestServiceHttpClient(requestService);
 		this.downloader = new ModelDownloader({ http: this.http, log, isAllowedUrl: isLocalChatModelUrl });
 		this._register(configuration.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration(LocalModelLlamaServerPathSettingId) && this.lastConfiguration?.ids.length) {
+			if (e.affectsConfiguration(LocalModelLlamaServerPathSettingId)) {
 				this.stopRouter();
 				this.clearRuntime();
+				if (!this.lastConfiguration?.ids.length) {
+					return;
+				}
 				for (const id of this.verified.keys()) {
 					this.update({ id, phase: 'starting' });
 				}
@@ -350,6 +356,47 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 				void this.configure(ids, contextSizes, quantizations).catch(error => this.log.error('[LocalChatModels] Reconfiguration failed', error));
 			}
 		}));
+	}
+
+	private get runtimeRoot(): string {
+		return join(this.environment.userDataPath, 'llama.cpp');
+	}
+
+	onDynamicRuntimeStatus(): Event<LocalChatRuntimeStatus> {
+		const store = new DisposableStore();
+		this.inferenceMonitors.add(store);
+		let previous: LocalChatRuntimeStatus | undefined;
+		let revision = 0;
+		const scheduler = store.add(new RunOnceScheduler(async () => {
+			const current = ++revision;
+			let status = this.runtimeStatus;
+			if (!status) {
+				try {
+					status = await inspectLocalChatRuntime(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId), this.runtimeRoot);
+				} catch (error) {
+					status = { phase: 'error', message: toErrorMessage(error), retry: false };
+				}
+			}
+			if (store.isDisposed || current !== revision) {
+				return;
+			}
+			if (!equals(previous, status)) {
+				previous = status;
+				change.fire(status);
+			}
+			if (!store.isDisposed && !this.runtimeStatus) {
+				scheduler.schedule(15000);
+			}
+		}, 0));
+		const change = store.add(new Emitter<LocalChatRuntimeStatus>({
+			onDidAddFirstListener: () => scheduler.schedule(),
+			onDidRemoveLastListener: () => this.inferenceMonitors.deleteAndDispose(store)
+		}));
+		store.add(this.runtimeChange.event(() => {
+			revision++;
+			scheduler.schedule();
+		}));
+		return change.event;
 	}
 
 	onDynamicInferenceStatus(id: string): Event<LocalChatInferenceStatus> {
@@ -409,34 +456,76 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 		return runtime.listDevices(binary, this.probeSignal);
 	}
 
-	private clearRuntime(): void {
+	private clearRuntime(status?: LocalChatRuntimeStatus): void {
 		this.runtimeLifetime.clear();
 		this.runtimeSetup = undefined;
 		this.runtime = undefined;
 		this.adapters = undefined;
+		this.runtimeStatus = status;
+		this.runtimeChange.fire();
+	}
+
+	private ensureRuntime(): Promise<ILocalChatRuntime> {
+		if (!this.runtimeSetup) {
+			const token = cancelOnDispose(this.runtimeLifetime);
+			this.runtimeStatus = { phase: 'checking' };
+			this.runtimeChange.fire();
+			this.runtimeSetup = this.transfers.queue('llama.cpp', async () => {
+				try {
+					const runtime = await this.prepareRuntime(token);
+					if (!token.isCancellationRequested) {
+						this.runtimeStatus = { phase: 'ready', build: runtime.build };
+						this.runtimeChange.fire();
+					}
+					return runtime;
+				} catch (error) {
+					if (!token.isCancellationRequested) {
+						this.clearRuntime({ phase: 'error', message: toErrorMessage(error), retry: true });
+					}
+					throw error;
+				}
+			});
+		}
+		return this.runtimeSetup;
+	}
+
+	async installRuntime(): Promise<void> {
+		const configuration = this.lastConfiguration;
+		if (configuration?.ids.length && this.runtimeStatus?.phase === 'error') {
+			await this.configure(configuration.ids, configuration.contextSizes, configuration.quantizations);
+			return;
+		}
+		const setup = this.ensureRuntime();
+		await setup;
+		if (setup === this.runtimeSetup && !this.lastConfiguration?.ids.length) {
+			this.clearRuntime();
+		}
 	}
 
 	protected async prepareRuntime(token: CancellationToken): Promise<ILocalChatRuntime> {
 		const binary = await prepareLocalChatRuntime(this.configuration.getValue<string>(LocalModelLlamaServerPathSettingId), {
-			root: join(this.environment.userDataPath, 'llama.cpp'),
+			root: this.runtimeRoot,
 			tempDir: this.environment.tmpDir.fsPath,
 			http: this.http, runner: this.runner, log: this.log,
-			onInstall: (runtimeBuild, percent) => {
+			onInstall: status => {
 				if (!token.isCancellationRequested) {
+					this.runtimeStatus = status;
+					this.runtimeChange.fire();
 					for (const id of this.lastConfiguration?.ids ?? []) {
-						this.update({ id, phase: 'installingRuntime', runtimeBuild, percent });
+						this.update({ id, phase: 'installingRuntime' });
 					}
 				}
 			}
 		}, token);
+		const build = managedRuntimeBuild(this.runtimeRoot, binary);
 		if (!this.isPc) {
-			return { binary };
+			return { binary, build };
 		}
 		const [adapters, devices] = await Promise.all([this.getAdapters(), this.listDevices(binary)]);
 		if (!devices) {
 			throw new Error(localize('localChatModels.devicesFailed', "Could not list llama-server devices. Check your llama.cpp build and GPU drivers."));
 		}
-		return { binary, pc: selectLocalChatPc(this.totalBytes, adapters, devices) };
+		return { binary, build, pc: selectLocalChatPc(this.totalBytes, adapters, devices) };
 	}
 
 	private async getPcInfo(): Promise<ILocalChatPc | undefined> {
@@ -494,11 +583,7 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 			this.clearRuntime();
 		} else if (!this.runtime) {
 			try {
-				if (!this.runtimeSetup) {
-					const token = cancelOnDispose(this.runtimeLifetime);
-					this.runtimeSetup = this.transfers.queue('llama.cpp', () => this.prepareRuntime(token));
-				}
-				const runtime = await this.runtimeSetup;
+				const runtime = await this.ensureRuntime();
 				if (version !== this.configurationVersion || this._store.isDisposed) {
 					return [...this.statuses.values()];
 				}
@@ -507,7 +592,6 @@ export class LocalChatModelsService extends Disposable implements ILocalChatMode
 				if (version !== this.configurationVersion || this._store.isDisposed) {
 					return [...this.statuses.values()];
 				}
-				this.clearRuntime();
 				this.log.error('[LocalChatModels] Runtime setup failed', error);
 				runtimeError = toErrorMessage(error);
 			}

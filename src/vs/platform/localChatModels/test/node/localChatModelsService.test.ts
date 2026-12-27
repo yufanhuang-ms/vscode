@@ -12,6 +12,7 @@ import { tmpdir } from 'os';
 import { DeferredPromise } from '../../../../base/common/async.js';
 import { bufferToStream, VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { Event } from '../../../../base/common/event.js';
 import { FileAccess } from '../../../../base/common/network.js';
 import { dirname, join } from '../../../../base/common/path.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -28,7 +29,7 @@ import { IRequestService } from '../../../request/common/request.js';
 import { ILocalChatPc, localChatMemoryBudget, localChatModels, variantDownloadBytes } from '../../common/localChatModels.js';
 import { checkLocalChatServer, localChatServerCandidates, selectLocalChatPc } from '../../node/localChatHardware.js';
 import { createLocalChatPreset, estimateLocalChatMemory, isLocalChatModelUrl, LocalChatModelsService, LocalChatPrefillProgress, readLocalChatInferenceStatus, unloadLocalChatModel } from '../../node/localChatModelsService.js';
-import { installLocalChatRuntime, localChatRuntimePackage, prepareLocalChatRuntime } from '../../node/localChatRuntime.js';
+import { inspectLocalChatRuntime, installLocalChatRuntime, localChatRuntimePackage, prepareLocalChatRuntime } from '../../node/localChatRuntime.js';
 
 suite('Local chat models', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -110,6 +111,25 @@ suite('Local chat models', () => {
 			await assert.rejects(checkDiscovered(124), /verify llama.cpp build b124/);
 			await checkDiscovered(122);
 			assert.deepStrictEqual([await prepareLocalChatRuntime(path, options(), CancellationToken.None), requests], [path, []]);
+		});
+
+		test('passive detection distinguishes missing, managed and external executables without probing them', async () => {
+			const detect = () => inspectLocalChatRuntime(undefined, root, async () => undefined);
+			const missing = await detect();
+			if (missing.phase === 'unsupported') {
+				return;
+			}
+			assert.strictEqual(missing.phase, 'missing');
+			const asset = localChatRuntimePackage(process.platform, process.arch)!;
+			const dir = join(root, `${asset.relativePath}-${asset.sha256.slice(0, 12)}`);
+			const server = join(dir, process.platform === 'win32' ? 'llama-server.exe' : 'llama-server');
+			await fs.mkdir(dir);
+			await fs.writeFile(server, 'not a runnable binary', { mode: 0o755 });
+			assert.deepStrictEqual([await detect(), await inspectLocalChatRuntime(server, root), await inspectLocalChatRuntime('', root, async () => server)], [
+				{ phase: 'installed', build: asset.build }, { phase: 'configured' }, { phase: 'detected' }
+			]);
+			await fs.unlink(server);
+			assert.deepStrictEqual(await detect(), missing);
 		});
 
 		test('reuses the pinned ZIP offline and does not replace a working build on failed upgrade', async () => {
@@ -215,10 +235,31 @@ suite('Local chat models', () => {
 			protected override readonly totalBytes = 32 * GiB;
 			protected override async prepareRuntime(token: CancellationToken) { return { binary: 'llama-server', pc: await probe(token) }; }
 		}(
-			new class extends mock<INativeEnvironmentService>() { override readonly userHome = URI.file(tmpdir()); }(),
+			new class extends mock<INativeEnvironmentService>() {
+				override readonly userHome = URI.file(tmpdir());
+				override readonly userDataPath = tmpdir();
+			}(),
 			configuration, new class extends mock<IRequestService>() { }(), new NullLogService()
 		));
 	}
+
+	test('standalone engine setup reports a retryable failure and can retry without enabling a model', async () => {
+		let attempts = 0;
+		const service = pcService(async () => {
+			if (++attempts === 1) {
+				throw new Error('Download interrupted');
+			}
+			return selectLocalChatPc(32 * GiB, [], []);
+		});
+		const changes: string[] = [];
+		store.add(service.onDidChangeStatus(status => changes.push(status.id)));
+		await assert.rejects(service.installRuntime(), /Download interrupted/);
+		const failure = await Event.toPromise(service.onDynamicRuntimeStatus());
+		await Promise.all([service.installRuntime(), service.installRuntime()]);
+		assert.deepStrictEqual([failure, attempts, changes, await service.getEndpoint()], [
+			{ phase: 'error', message: 'Download interrupted', retry: true }, 2, [], undefined
+		]);
+	});
 
 	test('a PC rejects a context above the safe budget and suggests the largest smaller context without changing it', async () => {
 		const service = pcService(async () => selectLocalChatPc(32 * GiB, [], []));

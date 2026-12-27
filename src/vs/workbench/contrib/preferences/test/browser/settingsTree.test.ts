@@ -412,6 +412,54 @@ suite('SettingsTree renderer', () => {
 		});
 	}
 
+	test('a shared installation prerequisite appears once, updates independently and does not toggle a model', () => {
+		const keys = ['test.firstModel', 'test.secondModel'];
+		const state = observableValue<{ text: string; action?: string }>('engine', { text: 'Not installed', action: 'Download' });
+		const status = observableValue('status', { text: 'Off', ready: false, disabled: false });
+		let installs = 0;
+		const prerequisite = { name: 'Inference Engine', state, install: () => installs++ };
+		for (const key of keys) {
+			settingInstallations.set(key, { name: key, status, prerequisite });
+			store.add(toDisposable(() => settingInstallations.delete(key)));
+		}
+		const configuration = new class extends TestConfigurationService {
+			isSettingAppliedForAllProfiles(): boolean { return false; }
+		}({ [APPLY_ALL_PROFILES_SETTING]: [] });
+		store.add(configuration.onDidChangeConfigurationEmitter);
+		const instantiationService = workbenchInstantiationService({ configurationService: () => configuration }, store);
+		instantiationService.stub(IExperimentalSettingsService, store.add(new ExperimentalSettingsService()));
+		instantiationService.stub(IManagedSettingsPresentationService, store.add(instantiationService.createInstance(ManagedSettingsPresentationService)));
+		instantiationService.stub(IUserDataSyncEnablementService, { isEnabled: () => false });
+		const model = store.add(instantiationService.createInstance(SettingsTreeModel, { settingsTarget: ConfigurationTarget.USER_LOCAL }, true));
+		model.update({ id: 'test', label: 'Test', settings: keys.map(key => new class extends mock<ISetting>() {
+			override key = key;
+			override type = 'boolean';
+			override description = ['Enable model'];
+			override scope = ConfigurationScope.APPLICATION;
+		}()) });
+		const renderers = store.add(instantiationService.createInstance(SettingTreeRenderers));
+		store.add(renderers.onDidChangeSetting(() => assert.fail('Engine setup must not change model settings')));
+		const renderer = renderers.allRenderers.find(renderer => renderer.templateId === 'settings.bool.template')!;
+		const container = document.createElement('div');
+		for (const [index, key] of keys.entries()) {
+			const template = renderer.renderTemplate(container.appendChild(document.createElement('div')));
+			store.add(toDisposable(() => renderer.disposeTemplate(template)));
+			renderer.renderElement(new class extends mock<ITreeNode<SettingsTreeElement, never>>() { override element = model.getElementsByName(key)![0]; }(), index, template);
+		}
+		const rows = container.querySelectorAll('.setting-installation-prerequisite');
+		const button = rows[0].querySelector<HTMLElement>('[role="button"]')!;
+		status.set({ text: 'Unavailable', ready: false, disabled: true }, undefined);
+		button.click();
+		status.set({ text: 'Off', ready: false, disabled: false }, undefined);
+		button.click();
+		state.set({ text: 'Downloading 42%' }, undefined);
+		const progress = container.querySelector('[role="checkbox"]')!.getAttribute('aria-label');
+		state.set({ text: 'Installed' }, undefined);
+		assert.deepStrictEqual([rows.length, installs, progress, button.parentElement?.hidden, rows[0].textContent?.includes('Installed')], [
+			1, 1, 'test.firstModel, Off. Enable model. Inference Engine: Downloading 42%', true, true
+		]);
+	});
+
 	test('installation status updates in place independently of the setting checkbox', () => {
 		const key = 'test.installation';
 		const status = observableValue('status', { text: 'Downloading 42%', ready: false });

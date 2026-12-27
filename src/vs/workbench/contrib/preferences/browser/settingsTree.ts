@@ -2060,6 +2060,14 @@ class SettingNumberRenderer extends AbstractSettingRenderer implements ITreeRend
 	}
 }
 
+function getInstallationPrerequisite(element: SettingsTreeSettingElement) {
+	const prerequisite = settingInstallations.get(element.setting.key)?.prerequisite;
+	if (prerequisite && element.parent?.children.find(child => child instanceof SettingsTreeSettingElement && settingInstallations.get(child.setting.key)?.prerequisite === prerequisite) === element) {
+		return prerequisite;
+	}
+	return undefined;
+}
+
 class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRenderer<SettingsTreeSettingElement, never, ISettingBoolItemTemplate> {
 	templateId = SETTINGS_BOOL_TEMPLATE_ID;
 
@@ -2163,6 +2171,38 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 			const description = renderAsPlaintext({ value: fixSettingLinks(dataElement.description, false) });
 			const variants = installation.variants;
 			const readOnly = dataElement.hasPolicyValue || dataElement.isAgentsReadOnly;
+			const prerequisite = getInstallationPrerequisite(dataElement);
+			if (prerequisite) {
+				const row = template.containerElement.insertBefore($('.setting-installation-prerequisite'), template.titleElement);
+				template.elementDisposables.add(toDisposable(() => row.remove()));
+				const heading = DOM.append(row, $('span.setting-item-label'));
+				heading.textContent = prerequisite.name;
+				const text = DOM.append(row, $('span', { tabIndex: -1 }));
+				const actions = DOM.append(row, $('div'));
+				const button = template.elementDisposables.add(new Button(actions, { ...defaultButtonStyles, secondary: true, title: false }));
+				template.elementDisposables.add(DOM.addDisposableListener(actions, DOM.EventType.MOUSE_DOWN, e => e.stopPropagation()));
+				template.elementDisposables.add(button.onDidClick(() => {
+					if (!readOnly && !installation.status.get().disabled && prerequisite.state.get().action) {
+						prerequisite.install();
+					}
+				}));
+				template.elementDisposables.add(autorun(reader => {
+					const state = prerequisite.state.read(reader);
+					const disabled = installation.status.read(reader).disabled;
+					text.textContent = state.text;
+					if (!state.action && button.hasFocus()) {
+						text.focus();
+					}
+					actions.hidden = !state.action;
+					if (state.action) {
+						button.label = state.action;
+						button.enabled = !readOnly && !disabled;
+						if (!dataElement.tabbable) {
+							removeChildrenFromTabOrder(actions);
+						}
+					}
+				}));
+			}
 			if (variants) {
 				const container = template.containerElement.insertBefore($('.setting-installation-variants'), template.deprecationWarningElement);
 				template.elementDisposables.add(toDisposable(() => container.remove()));
@@ -2194,11 +2234,15 @@ class SettingBoolRenderer extends AbstractSettingRenderer implements ITreeRender
 			let previousHeight = 0;
 			template.elementDisposables.add(autorun(reader => {
 				const { text, ready, disabled } = installation.status.read(reader);
+				const prerequisiteStatus = prerequisite?.state.read(reader);
 				const state = variants?.state.read(reader);
 				const blocked = !!variants && (!state || state.options[state.selected].isDisabled);
 				check.style.display = ready ? '' : 'none';
 				label.textContent = text;
-				template.checkbox.domNode.setAttribute('aria-label', localize('setting.installation', "{0}, {1}. {2}", installation.name, text, state ? localize('setting.installationDetails', "{0}. {1}", state.summary, description) : description));
+				const ariaLabel = localize('setting.installation', "{0}, {1}. {2}", installation.name, text, state ? localize('setting.installationDetails', "{0}. {1}", state.summary, description) : description);
+				template.checkbox.domNode.setAttribute('aria-label', prerequisiteStatus && prerequisite
+					? localize('setting.installationPrerequisite', "{0}. {1}: {2}", ariaLabel, prerequisite.name, prerequisiteStatus.text)
+					: ariaLabel);
 				const enabled = !disabled && !readOnly && (!blocked || template.checkbox.checked);
 				if (template.checkbox.enabled !== enabled) {
 					if (!enabled) {
@@ -2743,7 +2787,8 @@ class SettingsTreeAccessibilityProvider implements IListAccessibilityProvider<Se
 			if (descriptionWithoutSettingLinks.length) {
 				ariaLabelSections.push(descriptionWithoutSettingLinks);
 			}
-			return ariaLabelSections.join(' ');
+			const prerequisite = getInstallationPrerequisite(element);
+			return prerequisite ? prerequisite.state.map(state => [...ariaLabelSections, prerequisite.name, state.text].join(' ')) : ariaLabelSections.join(' ');
 		} else if (element instanceof SettingsTreeGroupElement) {
 			return element.label;
 		} else {

@@ -22,10 +22,17 @@ export interface ISettingInstallationVariants {
 	readonly summary: string;
 }
 
+export interface ISettingInstallationPrerequisite {
+	readonly name: string;
+	readonly state: IObservable<{ text: string; action?: string }>;
+	install(): void;
+}
+
 /** Live installation status for settings whose checkbox requests a download rather than indicating readiness. */
 export const settingInstallations = new Map<string, {
 	readonly name: string;
 	readonly status: IObservable<{ text: string; ready: boolean; disabled?: boolean }>;
+	readonly prerequisite?: ISettingInstallationPrerequisite;
 	readonly variants?: {
 		readonly state: IObservable<ISettingInstallationVariants | undefined>;
 		select(index: number): void;

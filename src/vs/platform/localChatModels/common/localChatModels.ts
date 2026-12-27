@@ -157,11 +157,21 @@ export interface ILocalChatModelStatus {
 	readonly id: string;
 	readonly quantization?: string;
 	readonly phase: 'installingRuntime' | 'downloading' | 'verifying' | 'starting' | 'available' | 'error' | 'off';
-	readonly runtimeBuild?: number;
 	readonly percent?: number;
 	readonly error?: string;
 	readonly suggestedContextSize?: number;
 }
+
+export type LocalChatRuntimeProgress =
+	| { readonly phase: 'verifying' | 'installing'; readonly build: number }
+	| { readonly phase: 'downloading'; readonly build: number; readonly percent: number };
+
+export type LocalChatRuntimeStatus =
+	| LocalChatRuntimeProgress
+	| { readonly phase: 'checking' | 'detected' | 'configured' | 'unsupported' }
+	| { readonly phase: 'missing' | 'installed'; readonly build: number }
+	| { readonly phase: 'ready'; readonly build?: number }
+	| { readonly phase: 'error'; readonly message: string; readonly retry: boolean };
 
 export type LocalChatInferenceStatus =
 	| { readonly phase: 'unloaded' | 'loading' | 'sleeping' | 'idle' | 'decoding' | 'busy' | 'failed' | 'unavailable' }
@@ -185,6 +195,8 @@ export const ILocalChatModelsService = createDecorator<ILocalChatModelsService>(
 export interface ILocalChatModelsService {
 	readonly _serviceBrand: undefined;
 	readonly onDidChangeStatus: Event<ILocalChatModelStatus>;
+	onDynamicRuntimeStatus(): Event<LocalChatRuntimeStatus>;
+	installRuntime(): Promise<void>;
 	onDynamicInferenceStatus(id: string): Event<LocalChatInferenceStatus>;
 	/** Release the resident worker, keeping the verified weights registered for the next request. */
 	unload(id: string): Promise<void>;

@@ -20,7 +20,7 @@ import { ConfigurationScope, Extensions, IConfigurationNode, IConfigurationRegis
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { registerSharedProcessRemoteService } from '../../../../platform/ipc/electron-browser/services.js';
-import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels } from '../../../../platform/localChatModels/common/localChatModels.js';
+import { canUnloadLocalChatModel, ILocalChatDeviceInfo, ILocalChatModelsService, ILocalChatModelStatus, localChatContextSize, LocalChatInferenceStatus, localChatModels, LocalChatRuntimeStatus } from '../../../../platform/localChatModels/common/localChatModels.js';
 import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IProgressService } from '../../../../platform/progress/common/progress.js';
@@ -32,7 +32,7 @@ import { ChatEntitlementContextKeys, IChatEntitlementService } from '../../../se
 import { IWorkbenchExtensionEnablementService } from '../../../services/extensionManagement/common/extensionManagement.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
-import { settingInstallations } from '../../preferences/common/preferences.js';
+import { ISettingInstallationPrerequisite, settingInstallations } from '../../preferences/common/preferences.js';
 import { ensureChatExtensionEnabled } from '../browser/chatManagement/chatModelSetup.js';
 import { ILanguageModelsConfigurationService } from '../common/languageModelsConfiguration.js';
 import { applyLocalChatContextSuggestion, canSetUpLocalChatModels, getLocalChatVariantOptions, isLocalChatGroup, localChatInference, localChatSecretKey, updateLocalChatModelsConfiguration } from '../common/localChatModelsConfiguration.js';
@@ -70,11 +70,28 @@ function inferenceLabel(status: LocalChatInferenceStatus): string {
 	}
 }
 
+function runtimeLabel(status: LocalChatRuntimeStatus): { text: string; action?: string } {
+	switch (status.phase) {
+		case 'checking': return { text: localize('localChatModels.checkRuntime', "Checking llama.cpp…") };
+		case 'configured': return { text: localize('localChatModels.configuredRuntime', "llama.cpp · Custom path detected") };
+		case 'detected': return { text: localize('localChatModels.detectedRuntime', "llama.cpp · System installation detected") };
+		case 'installed': return { text: localize('localChatModels.installedRuntime', "llama.cpp b{0} · Installed", status.build) };
+		case 'missing': return {
+			text: localize('localChatModels.missingRuntime', "llama.cpp b{0} · Not installed", status.build),
+			action: localize('localChatModels.downloadEngine', "Download llama.cpp")
+		};
+		case 'unsupported': return { text: localize('localChatModels.unsupportedRuntime', "Automatic installation is unavailable. Install llama.cpp and set {0}.", LocalModelLlamaServerPathSettingId) };
+		case 'downloading': return { text: localize('localChatModels.downloadRuntime', "Downloading llama.cpp b{0} · {1}%", status.build, status.percent) };
+		case 'verifying': return { text: localize('localChatModels.verifyRuntime', "Verifying llama.cpp b{0}…", status.build) };
+		case 'installing': return { text: localize('localChatModels.installRuntime', "Installing llama.cpp b{0}…", status.build) };
+		case 'ready': return { text: status.build ? localize('localChatModels.readyBuild', "llama.cpp b{0} · Ready", status.build) : localize('localChatModels.readyRuntime', "llama.cpp · Ready") };
+		case 'error': return { text: status.message, action: status.retry ? localize('localChatModels.retryRuntime', "Retry") : undefined };
+	}
+}
+
 function getStatusText(status: ILocalChatModelStatus): string {
 	switch (status.phase) {
-		case 'installingRuntime': return status.percent === undefined
-			? localize('localChatModels.installRuntime', "Installing llama.cpp b{0}…", status.runtimeBuild)
-			: localize('localChatModels.downloadRuntime', "Downloading llama.cpp b{0} · {1}%", status.runtimeBuild, status.percent);
+		case 'installingRuntime': return localize('localChatModels.waitRuntime', "Waiting for llama.cpp…");
 		case 'downloading': return localize('localChatModels.downloading', "Downloading {0}%", status.percent);
 		case 'verifying': return localize('localChatModels.verifying', "Verifying {0}%", status.percent);
 		case 'starting':
@@ -141,6 +158,16 @@ class LocalChatModelsContribution extends Disposable {
 		@IStorageService storage: IStorageService,
 	) {
 		super();
+		const runtime = observableFromEvent(this, service.onDynamicRuntimeStatus(), status => status ?? { phase: 'checking' } as const);
+		const prerequisite: ISettingInstallationPrerequisite = {
+			name: localize('localChatModels.engine', "Inference Engine"),
+			state: derivedOpts({ owner: this, equalsFn: objectsEqual }, reader => runtimeLabel(runtime.read(reader))),
+			install: () => {
+				if (this.canSetUp()) {
+					this.service.installRuntime().catch(error => this.notifications.error(error));
+				}
+			}
+		};
 		for (const model of localChatModels) {
 			const key = `chat.localModels.variant.${model.id}`;
 			const index = this.variantIndices.get(model.id)!;
@@ -158,7 +185,7 @@ class LocalChatModelsContribution extends Disposable {
 				return device && getLocalChatVariantOptions(model, index.read(reader), this.contexts.get(model.id)!.read(reader), device);
 			});
 			settingInstallations.set(model.setting, {
-				name: model.name, status: this.statuses.get(model.id)!,
+				name: model.name, status: this.statuses.get(model.id)!, prerequisite,
 				variants: {
 					state,
 					select: selected => {

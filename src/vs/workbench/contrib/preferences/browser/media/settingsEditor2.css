@@ -659,6 +659,15 @@
 	cursor: initial;
 }
 
+.settings-editor .setting-installation-prerequisite {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--vscode-spacing-size80);
+	margin-bottom: var(--vscode-spacing-size120);
+	overflow-wrap: anywhere;
+}
+
 .settings-editor .setting-installation-status {
 	margin-inline-start: var(--vscode-spacing-size80);
 	overflow-wrap: anywhere;

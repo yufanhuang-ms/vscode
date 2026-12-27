@@ -15,6 +15,7 @@ import { LocalModelLlamaServerPathSettingId } from '../../agentHost/common/local
 import { type ILocalModelHttpClient, isSafeModelFileName, LocalModelDownloadError, ModelDownloader } from '../../agentHost/node/copilot/localModelBridge/shim/downloader.js';
 import type { IProcessRunner } from '../../agentHost/node/copilot/localModelBridge/shim/processRunner.js';
 import type { ILogService } from '../../log/common/log.js';
+import type { LocalChatRuntimeProgress, LocalChatRuntimeStatus } from '../common/localChatModels.js';
 import { checkLocalChatServer, resolveServerPath } from './localChatHardware.js';
 
 // ggml-org/llama.cpp v1.2.0 points to b13368. Update the build and release asset digests together.
@@ -50,7 +51,43 @@ interface IRuntimeOptions {
 	readonly http: ILocalModelHttpClient;
 	readonly runner: IProcessRunner;
 	readonly log: ILogService;
-	readonly onInstall: (build: number, percent?: number) => void;
+	readonly onInstall: (status: LocalChatRuntimeProgress) => void;
+}
+
+function runtimePaths(root: string, asset: IRuntimePackage) {
+	const windows = asset.relativePath.endsWith('.zip');
+	const executable = windows ? 'llama-server.exe' : 'llama-server';
+	const directory = join(root, `${asset.relativePath}-${asset.sha256.slice(0, 12)}`);
+	return { windows, executable, directory, binary: join(directory, executable) };
+}
+
+export function managedRuntimeBuild(root: string, binary: string): number | undefined {
+	const asset = localChatRuntimePackage(process.platform, process.arch, detectLibcSync());
+	return asset && runtimePaths(root, asset).binary === binary ? asset.build : undefined;
+}
+
+/** Settings can discover executables without running them or starting a transfer. */
+export async function inspectLocalChatRuntime(configured: string | undefined, root: string, findServer = resolveServerPath): Promise<LocalChatRuntimeStatus> {
+	if (await findServer(configured)) {
+		return { phase: configured?.trim() ? 'configured' : 'detected' };
+	}
+	const asset = localChatRuntimePackage(process.platform, process.arch, detectLibcSync());
+	if (!asset) {
+		return { phase: 'unsupported' };
+	}
+	const { directory, binary } = runtimePaths(root, asset);
+	try {
+		if ((await fs.lstat(directory)).isDirectory() && (await fs.lstat(binary)).isFile()) {
+			await fs.access(binary, fs.constants.X_OK);
+			return { phase: 'installed', build };
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EACCES') {
+			throw error;
+		}
+	}
+	return { phase: 'missing', build };
 }
 
 export async function prepareLocalChatRuntime(configured: string | undefined, options: IRuntimeOptions, token: CancellationToken): Promise<string> {
@@ -108,11 +145,8 @@ async function extractRuntimeTar(archive: string, staging: string, build: number
 /** Publish a version only after verifying the archive, the executable and its adjacent libraries. */
 export async function installLocalChatRuntime(asset: IRuntimePackage, options: IRuntimeOptions, token: CancellationToken): Promise<string> {
 	const { root, log, runner, tempDir, http, onInstall } = options;
-	const { relativePath, build, sha256 } = asset;
-	const windows = relativePath.endsWith('.zip');
-	const executable = windows ? 'llama-server.exe' : 'llama-server';
-	const directory = join(root, `${relativePath}-${sha256.slice(0, 12)}`);
-	const binary = join(directory, executable);
+	const { relativePath, build } = asset;
+	const { windows, executable, directory, binary } = runtimePaths(root, asset);
 	const url = `https://github.com/ggml-org/llama.cpp/releases/download/b${build}/${relativePath}`;
 	const lifetime = new DisposableStore();
 	try {
@@ -144,10 +178,12 @@ export async function installLocalChatRuntime(asset: IRuntimePackage, options: I
 				return value === url || (!!parsed && parsed.protocol === 'https:' && parsed.host === 'release-assets.githubusercontent.com' && !parsed.username && !parsed.password && !parsed.hash);
 			}
 		});
-		onInstall(build, 0);
+		onInstall({ phase: 'downloading', build, percent: 0 });
 		const download = () => downloader.download({
 			modelId: relativePath, files: [{ ...asset, url }], targetDir: root, familyDir: root, signal,
-			onProgress: progress => onInstall(build, progress.phase === 'downloading' ? Math.floor(100 * progress.completedBytes / progress.totalBytes) : undefined)
+			onProgress: progress => onInstall(progress.phase === 'downloading'
+				? { phase: 'downloading', build, percent: Math.floor(100 * progress.completedBytes / progress.totalBytes) }
+				: { phase: progress.phase === 'verifying' ? 'verifying' : 'installing', build })
 		});
 		try {
 			await download();
