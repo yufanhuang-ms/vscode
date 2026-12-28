@@ -113,6 +113,22 @@ suite('Local chat models', () => {
 			assert.deepStrictEqual([await prepareLocalChatRuntime(path, options(), CancellationToken.None), requests], [path, []]);
 		});
 
+		test('Windows uses the configured installation directory for both detection and setup', async function () {
+			if (process.platform !== 'win32') {
+				this.skip();
+			}
+			const directory = join(root, 'Program Files', 'llama.cpp');
+			await fs.mkdir(directory, { recursive: true });
+			await assert.rejects(inspectLocalChatRuntime(directory, root), /absolute path/);
+			await assert.rejects(prepareLocalChatRuntime(directory, options(), CancellationToken.None), /absolute path/);
+
+			const server = join(directory, 'llama-server.exe');
+			await fs.writeFile(server, '123');
+			assert.deepStrictEqual(await inspectLocalChatRuntime(directory, root), { phase: 'configured' });
+			assert.strictEqual(await prepareLocalChatRuntime(directory, options(), CancellationToken.None), server);
+			assert.deepStrictEqual(requests, []);
+		});
+
 		test('passive detection distinguishes missing, managed and external executables without probing them', async () => {
 			const detect = () => inspectLocalChatRuntime(undefined, root, async () => undefined);
 			const missing = await detect();

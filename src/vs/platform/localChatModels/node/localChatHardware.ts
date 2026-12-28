@@ -79,9 +79,15 @@ export function localChatServerCandidates(configured: string | undefined, platfo
 export async function resolveServerPath(configured: string | undefined): Promise<string | undefined> {
 	for (const candidate of localChatServerCandidates(configured, process.platform, process.env)) {
 		try {
-			await fs.access(candidate, constants.X_OK);
-			if ((await fs.stat(candidate)).isFile()) {
-				return candidate;
+			let binary = candidate;
+			let stat = await fs.stat(binary);
+			if (process.platform === 'win32' && configured?.trim() && stat.isDirectory()) {
+				binary = win32.join(candidate, 'llama-server.exe');
+				stat = await fs.stat(binary);
+			}
+			if (stat.isFile()) {
+				await fs.access(binary, constants.X_OK);
+				return binary;
 			}
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
@@ -91,7 +97,7 @@ export async function resolveServerPath(configured: string | undefined): Promise
 		}
 	}
 	if (configured?.trim()) {
-		throw new Error(localize('localChatModels.path', "Set {0} to the absolute path of an existing llama-server executable.", LocalModelLlamaServerPathSettingId));
+		throw new Error(localize('localChatModels.path', "Set {0} to the absolute path of an existing llama-server executable, or clear it to enable automatic detection and installation.", LocalModelLlamaServerPathSettingId));
 	}
 	return undefined;
 }
