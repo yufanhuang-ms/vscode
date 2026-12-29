@@ -11,7 +11,6 @@ import { createDecorator } from '../../../instantiation/common/instantiation.js'
 import { localChatModelId } from '../../../localChatModels/common/localChatModels.js';
 import { ILogService } from '../../../log/common/log.js';
 import type { IByokLmChatResult } from '../../common/agentHostByokLm.js';
-import { SessionServerToolName } from '../../common/serverToolNames.js';
 import { IByokLmBridgeRegistry } from '../byokLmBridgeRegistry.js';
 import { parseProxyBearer } from '../claude/claudeProxyAuth.js';
 import {
@@ -21,7 +20,6 @@ import {
 	LoopbackProxyServer,
 	readProxyRequestBody,
 } from '../shared/loopbackProxyServer.js';
-import { explicitRenameChatTool } from '../shared/sessionServerTools.js';
 import {
 	BYOK_MAX_TOOLS,
 	bridgeResultToResponsesBody,
@@ -38,6 +36,7 @@ import {
 	responsesToolsToBridge,
 	ResponsesTranslationError,
 } from './byokResponsesTranslation.js';
+import { CopilotToolName } from './copilotToolDisplay.js';
 
 // #region Public types
 
@@ -104,6 +103,14 @@ const VENDOR_PATH_PREFIX = '/v/';
 const RESPONSES_SUFFIX = '/responses';
 const MAX_PENDING_TOOL_CONTINUATIONS = 256;
 const MAX_STATEFUL_RESPONSE_ID_MAPPINGS = 256;
+
+const LOCAL_CHAT_MODEL_TOOLS: ReadonlySet<string> = new Set([
+	CopilotToolName.Bash, CopilotToolName.ReadBash, CopilotToolName.StopBash, CopilotToolName.ListBash,
+	CopilotToolName.View, CopilotToolName.Create, CopilotToolName.Edit,
+	CopilotToolName.Grep, CopilotToolName.Glob,
+	CopilotToolName.WebFetch, CopilotToolName.ReadResource,
+	CopilotToolName.AskUser,
+]);
 
 type PendingToolCallKind = 'function_call' | 'custom_tool_call';
 
@@ -333,16 +340,9 @@ export class ByokLmProxyService extends LoopbackProxyServer<ByokLmProxyState> im
 			...(streamingRequest ? { requestId: nextRequestId() } : {}),
 		};
 
-		// The SDK's tool inventory is session-wide, but the model can change on every turn.
-		// Match the title contribution's opt-out without disabling user-requested renames.
+		// Limit local prefill per request: the SDK's tool inventory survives model switches.
 		if (bridgeRequest.tools && localChatModelId(`${vendor}/${bridgeRequest.modelId}`)) {
-			bridgeRequest.tools = bridgeRequest.tools.map(tool => {
-				if (tool.type !== 'function' || tool.name !== SessionServerToolName.RenameChat) {
-					return tool;
-				}
-				const { description, inputSchema } = explicitRenameChatTool();
-				return { ...tool, description, parametersSchema: inputSchema };
-			});
+			bridgeRequest.tools = bridgeRequest.tools.filter(tool => LOCAL_CHAT_MODEL_TOOLS.has(tool.name));
 		}
 
 		const capped = capBridgeTools(bridgeRequest);

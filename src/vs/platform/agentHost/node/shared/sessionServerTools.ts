@@ -241,7 +241,7 @@ const renameChatInputSchema: NonNullable<ToolDefinition['inputSchema']> = {
 	required: ['title'],
 };
 
-export function explicitRenameChatTool() {
+function explicitRenameChatTool() {
 	const { automatic: _automatic, ...properties } = renameChatInputSchema.properties ?? {};
 	return {
 		description: 'Rename one specific chat when the user explicitly asks to rename it. Automatic naming is handled by the host; do not call this tool to name a fresh chat. Renaming the default chat also names its owning session, while peer-chat titles remain independent. Use a short, human-friendly chat name in sentence case (1-4 words). Pass an `agent-host-session://` session or chat link to target another chat, or omit `chat` to rename the chat in which this tool is running. Every invocation replaces the current title.',

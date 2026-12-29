@@ -12,7 +12,6 @@ import type { IByokLmBridgeConnection, IByokLmChatRequest, IByokLmChatResult, IB
 import { ByokLmBridgeRegistry } from '../../node/byokLmBridgeRegistry.js';
 import { ByokLmProxyService, type IByokLmProxyHandle, type IByokLmToolsCappedEvent } from '../../node/copilot/byokLmProxyService.js';
 import { BYOK_MAX_TOOLS } from '../../node/copilot/byokResponsesTranslation.js';
-import { explicitRenameChatTool } from '../../node/shared/sessionServerTools.js';
 
 /**
  * Exercises the inference path end-to-end without the Copilot SDK runtime:
@@ -149,17 +148,16 @@ suite('ByokLmProxyService', () => {
 		);
 	});
 
-	test('managed local models get explicit-only chat renaming even when the session advertises automatic naming', async () => {
+	test('limits tools per managed local model request without restricting other endpoints in the same session', async () => {
 		const requests: IByokLmChatRequest[] = [];
-		const tools = [
-			{ type: 'function', name: 'rename_chat', description: 'Name a fresh chat', parameters: { type: 'object', properties: { title: { type: 'string' }, automatic: { type: 'boolean' } } } },
-			{ type: 'function', name: 'readFile', description: 'Read a file', parameters: { type: 'object' } },
-		];
+		const allowed = ['bash', 'read_bash', 'stop_bash', 'list_bash', 'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'];
+		const names = ['rename_chat', 'session_store_sql', 'task', ...allowed, 'tool_search_tool', 'add_artifact_or_reference', 'other'];
+		const tools = names.map(name => ({ type: 'function', name, description: name, parameters: { type: 'object' } }));
 		await withProxy(async request => {
 			requests.push(request);
 			return { output: [{ type: 'message', content: [{ type: 'text', text: 'ok' }] }] };
 		}, async handle => {
-			for (const model of ['VS Code Local Models/muse-glimmer-1.5-30b', 'Other/muse-glimmer-1.5-30b']) {
+			for (const model of ['VS Code Local Models/qwen4-35b-a3b', 'Other/qwen4-35b-a3b', 'VS Code Local Models/muse-glimmer-1.5-30b']) {
 				const response = await fetch(responsesUrl(handle, 'customendpoint'), {
 					method: 'POST', headers: authHeaders(handle),
 					body: JSON.stringify({ model, input: 'who are you?', tools }),
@@ -168,12 +166,30 @@ suite('ByokLmProxyService', () => {
 				assert.strictEqual(response.status, 200);
 			}
 		});
-		const explicit = explicitRenameChatTool();
-		const [rename, read] = tools.map(({ parameters, ...tool }) => ({ ...tool, parametersSchema: parameters }));
-		assert.deepStrictEqual(requests.map(request => request.tools), [
-			[{ ...rename, description: explicit.description, parametersSchema: explicit.inputSchema }, read],
-			[rename, read],
-		]);
+		assert.deepStrictEqual(requests.map(request => request.tools?.map(tool => tool.name)), [allowed, names, allowed]);
+	});
+
+	test('managed local models do not regain tools loaded by a previous tool search', async () => {
+		const requests: IByokLmChatRequest[] = [];
+		const view = { type: 'function', name: 'view', description: 'View a file', parameters: { type: 'object' } };
+		await withProxy(async request => {
+			requests.push(request);
+			return { output: [{ type: 'message', content: [{ type: 'text', text: 'ok' }] }] };
+		}, async handle => {
+			const input = [
+				{ type: 'tool_search_call', call_id: 'call_search', arguments: { query: 'sessions' } },
+				{ type: 'tool_search_output', call_id: 'call_search', tools: [{ type: 'function', name: 'list_sessions', parameters: { type: 'object' } }] },
+			];
+			const response = await fetch(responsesUrl(handle, 'customendpoint'), {
+				method: 'POST', headers: authHeaders(handle),
+				body: JSON.stringify({ model: 'VS Code Local Models/qwen4-35b-a3b', input, tools: [view] }),
+			});
+			await response.text();
+			assert.strictEqual(response.status, 200);
+		});
+		assert.deepStrictEqual(requests.map(request => request.tools), [[{
+			type: 'function', name: 'view', description: view.description, parametersSchema: view.parameters,
+		}]]);
 	});
 
 	test('caps tools at the BYOK limit, reports the session, and still serves the request', async () => {
