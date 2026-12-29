@@ -4653,6 +4653,33 @@ suite('CopilotSessionLauncher resume config', () => {
 		return (await (launcher as unknown as { _buildSessionConfig(plan: unknown, runtime: unknown, onManagedSettingsResolved: () => void): Promise<{ config: ResumeSessionOptions }> })._buildSessionConfig(plan, runtime, () => { })).config;
 	}
 
+	test('managed local models restrict SDK tool guidance and respect narrower overrides', async () => {
+		const store = disposables.add(new DisposableStore());
+		const model = { id: 'customendpoint/VS Code Local Models/qwen4-35b-a3b' };
+		const snapshot = {
+			discoveredAgents: [], additionalRootInstructions: [], plugins: [], mcpServers: {},
+			tools: [{ name: CLIENT_TOOL_SEARCH_REFERENCE_NAME }, { name: 'openBrowserPage' }, { name: 'clickElement' }],
+		};
+		const defaults = { [AgentHostByokModelsEnabledConfigKey]: false };
+		const config = await buildResumeConfig(createLauncher(store, defaults), model, snapshot);
+		const restricted = await buildResumeConfig(createLauncher(store, {
+			...defaults,
+			modelCapabilityOverrides: { '*': { availableTools: ['view', 'builtin:edit', 'builtin:task', 'custom:*'] } },
+		}), model, snapshot);
+		const instructions = config.systemMessage?.mode === 'customize' ? config.systemMessage.sections?.tool_instructions?.content : undefined;
+		assert.deepStrictEqual({
+			tools: config.tools?.availableTools,
+			search: config.tools?.search,
+			extraGuidance: instructions?.match(/subagent|task tool|tool search|openBrowserPage/gi),
+			restricted: restricted.tools?.availableTools,
+		}, {
+			tools: ['bash', 'read_bash', 'stop_bash', 'list_bash', 'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'].map(name => `builtin:${name}`),
+			search: { enabled: false },
+			extraGuidance: null,
+			restricted: ['builtin:view', 'builtin:edit'],
+		});
+	});
+
 	test('excludes native dynamic workflow tools even when explicitly allowlisted', async () => {
 		const store = disposables.add(new DisposableStore());
 		const config = await buildResumeConfig(createLauncher(store, {

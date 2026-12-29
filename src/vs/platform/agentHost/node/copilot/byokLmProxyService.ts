@@ -36,7 +36,7 @@ import {
 	responsesToolsToBridge,
 	ResponsesTranslationError,
 } from './byokResponsesTranslation.js';
-import { CopilotToolName } from './copilotToolDisplay.js';
+import { LOCAL_CHAT_MODEL_TOOLS } from './copilotBuiltinToolAllowlist.js';
 
 // #region Public types
 
@@ -103,14 +103,6 @@ const VENDOR_PATH_PREFIX = '/v/';
 const RESPONSES_SUFFIX = '/responses';
 const MAX_PENDING_TOOL_CONTINUATIONS = 256;
 const MAX_STATEFUL_RESPONSE_ID_MAPPINGS = 256;
-
-const LOCAL_CHAT_MODEL_TOOLS: ReadonlySet<string> = new Set([
-	CopilotToolName.Bash, CopilotToolName.ReadBash, CopilotToolName.StopBash, CopilotToolName.ListBash,
-	CopilotToolName.View, CopilotToolName.Create, CopilotToolName.Edit,
-	CopilotToolName.Grep, CopilotToolName.Glob,
-	CopilotToolName.WebFetch, CopilotToolName.ReadResource,
-	CopilotToolName.AskUser,
-]);
 
 type PendingToolCallKind = 'function_call' | 'custom_tool_call';
 

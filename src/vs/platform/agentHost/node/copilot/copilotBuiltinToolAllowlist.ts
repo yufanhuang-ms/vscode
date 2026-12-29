@@ -4,6 +4,16 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { RUNTIME_TOOL_SEARCH_TOOL_NAME } from '../../common/toolSearchConstants.js';
+import { CopilotToolName } from './copilotToolDisplay.js';
+
+/** Keep the SDK's prompt and the BYOK request on the same managed local model tool budget. */
+export const LOCAL_CHAT_MODEL_TOOLS: ReadonlySet<string> = new Set([
+	CopilotToolName.Bash, CopilotToolName.ReadBash, CopilotToolName.StopBash, CopilotToolName.ListBash,
+	CopilotToolName.View, CopilotToolName.Create, CopilotToolName.Edit,
+	CopilotToolName.Grep, CopilotToolName.Glob,
+	CopilotToolName.WebFetch, CopilotToolName.ReadResource,
+	CopilotToolName.AskUser,
+]);
 
 /**
  * Runtime built-in tools the Agent Host lets the Copilot SDK register. Every

@@ -53,6 +53,9 @@ export interface IAgentHostPromptContext {
 	/** Whether deferred tool search is active for this session. */
 	toolSearchActive: boolean;
 
+	/** Whether the session offers the runtime's task tool. */
+	readonly taskToolEnabled?: boolean;
+
 	/**
 	 * Whether this is a workspace-less session. When `true`, the
 	 * resolved system message gets a scratch/repoless section (see
@@ -202,6 +205,7 @@ export class AgentHostPromptRegistry {
 		const lineContext: IToolInstructionContext = {
 			hasTool: name => context.hasClientTool(name),
 			getSetting: key => context.getSetting(key),
+			taskToolEnabled: context.taskToolEnabled,
 		};
 		if (config.mode === 'replace') {
 			const lines = universalToolInstructions(lineContext, toolSearchInstructionLines(context.toolSearchActive));

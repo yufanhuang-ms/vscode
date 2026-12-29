@@ -40,6 +40,7 @@ import { INativeEnvironmentService } from '../../../environment/common/environme
 import { FileOperationResult, FileSystemProviderCapabilities, IFileService, toFileOperationResult } from '../../../files/common/files.js';
 import { gitHubMcpServerUrl } from '../../../github/common/githubEndpoints.js';
 import { IInstantiationService } from '../../../instantiation/common/instantiation.js';
+import { localChatModelId } from '../../../localChatModels/common/localChatModels.js';
 import { ILogService, LogLevel } from '../../../log/common/log.js';
 import product from '../../../product/common/product.js';
 import { ITelemetryService } from '../../../telemetry/common/telemetry.js';
@@ -4733,6 +4734,11 @@ export class CopilotAgentSession extends Disposable {
 	clientToolsRequireRestart(tools: readonly ToolDefinition[]): boolean {
 		if (!this._clientToolConfiguration) {
 			throw new Error('Client tool configuration is unavailable');
+		}
+		// A live model switch cannot replace the SDK's launch-time tool filter or its prompt.
+		const launchModel = this._launchPlan.kind === 'create' ? this._launchPlan.model : this._launchPlan.fallback.model;
+		if (this._appliedModelSelection && !!localChatModelId(launchModel?.id ?? '') !== !!localChatModelId(this._appliedModelSelection.id)) {
+			return true;
 		}
 		const configuration = this._clientToolConfiguration;
 		return !equals(configuration.sessionConfig, configuration.resolve(tools).sessionConfig);

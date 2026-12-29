@@ -36,6 +36,8 @@ type CopilotCliConfigDefinition = typeof copilotCliConfigSchema.definition;
  * `IAgentHostPromptContext`.
  */
 export interface IToolInstructionContext {
+	readonly taskToolEnabled?: boolean;
+
 	/** Whether a client tool is available in the session, by camelCase `toolReferenceName`. */
 	hasTool(name: string): boolean;
 
@@ -66,7 +68,7 @@ export const COPILOT_AGENT_HOST_SUBAGENT_TOOL_INSTRUCTIONS = [
 	'When launching subagents with the task tool, leave the `model`, `reasoning_effort`, and `context_tier` parameters unset — each agent type already runs on a model suited to it, and overriding the model changes the session\'s cost and behavior profile.',
 	'Only set the task tool\'s `model` parameter when the user explicitly names the model the subagent should run on.',
 ].join('\n');
-const subagentToolInstructions: ToolInstructionLine = () => COPILOT_AGENT_HOST_SUBAGENT_TOOL_INSTRUCTIONS;
+const subagentToolInstructions: ToolInstructionLine = context => context.taskToolEnabled === false ? undefined : COPILOT_AGENT_HOST_SUBAGENT_TOOL_INSTRUCTIONS;
 
 /**
  * Front-end guidance for the integrated browser tools, ported from the Copilot

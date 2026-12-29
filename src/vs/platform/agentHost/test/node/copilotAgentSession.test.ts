@@ -34041,6 +34041,21 @@ Use the attached image as context.
 			assert.strictEqual((await result).textResultForLlm, 'page title');
 		});
 
+		test('refreshes the SDK tool profile when switching into or out of managed local models', async () => {
+			const local = 'customendpoint/VS Code Local Models/qwen4-35b-a3b';
+			const other = 'customendpoint/Other/qwen4-35b-a3b';
+			const results = [];
+			for (const [modelId, target] of [[other, local], [local, other]]) {
+				const { session, runtime } = await createAgentSession(disposables, { modelId, clientSnapshot: snapshot });
+				runtime.configureClientTools!(clientToolConfiguration());
+				await session.setModel(target);
+				const changed = session.clientToolsRequireRestart(snapshot.tools);
+				await session.setModel(modelId);
+				results.push({ changed, restored: session.clientToolsRequireRestart(snapshot.tools) });
+			}
+			assert.deepStrictEqual(results, [{ changed: true, restored: false }, { changed: true, restored: false }]);
+		});
+
 		test('client tool refresh compares the complete initialization data before applying SDK tools', async () => {
 			const { session, runtime, mockSession } = await createAgentSession(disposables, { clientSnapshot: snapshot });
 			const configuration = clientToolConfiguration();

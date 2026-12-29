@@ -21,6 +21,7 @@ import { localize } from '../../../../nls.js';
 import type { IParsedAgent, IParsedRule } from '../../../agentPlugins/common/pluginParsers.js';
 import { FileOperationResult, IFileService, toFileOperationResult } from '../../../files/common/files.js';
 import { ICopilotHomeService } from '../../../environment/common/copilotHome.js';
+import { localChatModelId } from '../../../localChatModels/common/localChatModels.js';
 import { ILogService, LogLevel } from '../../../log/common/log.js';
 import { ITelemetryService, TelemetryLevel } from '../../../telemetry/common/telemetry.js';
 import { AgentSession, type IAgentModelInfo } from '../../common/agent.js';
@@ -64,7 +65,7 @@ import { getModelSourceDefaultReasoningEffort, getModelSourcePlaceholder, isMode
 import { ShellManager, createShellTools, type IUnsandboxedCommandConfirmationRequest } from './copilotShellTools.js';
 import { isAutoModel, isGpt56Model } from './modelIdentifiers.js';
 import { CopilotToolName, EPHEMERAL_DISABLED_COPILOT_TOOLS } from './copilotToolDisplay.js';
-import { COPILOT_DEFAULT_AVAILABLE_TOOLS, PROGRAMMATIC_TOOL_CALLING_TOOL_NAME } from './copilotBuiltinToolAllowlist.js';
+import { COPILOT_DEFAULT_AVAILABLE_TOOLS, LOCAL_CHAT_MODEL_TOOLS, PROGRAMMATIC_TOOL_CALLING_TOOL_NAME } from './copilotBuiltinToolAllowlist.js';
 import './prompts/allPrompts.js';
 import { agentHostPromptRegistry, type IAgentHostPromptContext } from './prompts/promptRegistry.js';
 import { applyPromptOverridesFromString, resolveConfiguredPromptOverride } from './prompts/promptOverride.js';
@@ -795,6 +796,19 @@ function getModelCapabilitiesOverride(value: Record<string, unknown> | undefined
 
 /** The sources a bare `'*'` means; the SDK only accepts source-qualified wildcards. */
 const TOOL_FILTER_SOURCE_WILDCARDS = ['builtin:*', 'mcp:*', 'custom:*'];
+
+/** Host shell and virtual search replacements register as custom tools, not built-ins. */
+function localChatToolFilter(configured: readonly string[] | undefined, replacements: readonly Tool[]): string[] {
+	const result: string[] = [];
+	for (const name of LOCAL_CHAT_MODEL_TOOLS) {
+		const source = replacements.some(tool => tool.name === name) ? 'custom' : 'builtin';
+		const pattern = `${source}:${name}`;
+		if (!configured || configured.includes(name) || configured.includes(pattern) || configured.includes(`${source}:*`)) {
+			result.push(pattern);
+		}
+	}
+	return result;
+}
 
 /**
  * The patterns in a tool-filter override, or `undefined` when the value is not a
@@ -1836,15 +1850,20 @@ export class CopilotSessionLauncher implements ICopilotSessionLauncher {
 			const description = typeof value === 'string' ? JSON.stringify(value.slice(0, 40)) : typeof value;
 			this._logService.warn(`[Copilot:${plan.sessionId}] Ignoring invalid 'family' capability override ${description} for '${modelId}'; expected a model id of at most 128 characters`);
 		});
-		// Re-applied on every launch and resume, but NOT on a mid-session model
-		// change: a session keeps the filters of the model it launched with.
+		// The SDK fixes these filters at launch. Crossing the managed local model boundary requires a refresh.
 		const availableToolsOverride = resolveModelCapabilityOverrideField(capabilityOverrides, model?.id, 'availableTools', (value): value is string | readonly string[] => normalizeToolFilterPatterns(value) !== undefined, () => {
 			this._logService.warn(`[Copilot:${plan.sessionId}] Ignoring unusable 'availableTools' capability override for '${modelId}'; expected an array of tool patterns`);
 		});
 		const excludedToolsOverride = resolveModelCapabilityOverrideField(capabilityOverrides, model?.id, 'excludedTools', (value): value is string | readonly string[] => normalizeToolFilterPatterns(value) !== undefined, () => {
 			this._logService.warn(`[Copilot:${plan.sessionId}] Ignoring unusable 'excludedTools' capability override for '${modelId}'; expected an array of tool patterns`);
 		});
-		const availableTools = getToolFilterOverride(availableToolsOverride, 'availableTools', modelId, this._logService, plan.sessionId);
+		const bridgedPermissions = this._managedSettingsService.policy.get().permissions;
+		const resolved = await resolveCopilotSessionManagedSettings(plan, runtime.cancellationToken, runtime.reportManagedSettingsActivity);
+		// Virtual search reads files directly, so it must respect managed workspace retrieval restrictions.
+		const virtualSearchTools = plan.virtualSessionFs && !isManagedWorkspaceRetrievalWithheld(resolved.resolved) ? createCopilotVirtualSearchTools(plan.virtualSessionFs) : [];
+		const configuredTools = getToolFilterOverride(availableToolsOverride, 'availableTools', modelId, this._logService, plan.sessionId);
+		const managedLocal = launchModelId !== undefined && localChatModelId(launchModelId) !== undefined;
+		const availableTools = managedLocal ? localChatToolFilter(configuredTools, [...shellTools, ...virtualSearchTools]) : configuredTools;
 		const excludedTools = getToolFilterOverride(excludedToolsOverride, 'excludedTools', modelId, this._logService, plan.sessionId);
 		// Allow-list by default: a runtime built-in that is not in the host's list stays off until adopted.
 		// `run_program` is adopted only for the opt-in; an explicit per-model filter still decides on its own.
@@ -1908,12 +1927,8 @@ export class CopilotSessionLauncher implements ICopilotSessionLauncher {
 		const toolSearchActive = resolveToolSearch(filterClientToolNames(trustedClientToolNames(plan.snapshot.tools), availableTools, excludedTools))?.enabled === true;
 		const serverTools = runtime.createServerSdkTools(toolSearchActive);
 		const extensionTools = [...createCopilotExtensionTools(canvasRuntimeEnabled, () => runtime.reloadExtensions(), this._logService), ...runtime.createModelRouterTools?.() ?? []];
-		const bridgedPermissions = this._managedSettingsService.policy.get().permissions;
-		const resolved = await resolveCopilotSessionManagedSettings(plan, runtime.cancellationToken, runtime.reportManagedSettingsActivity);
 		runtime.setApprovalPolicy?.(resolved.resolved, bridgedPermissions);
 		const permissionMode = runtime.resolveInitialPermissionMode?.();
-		// The overrides read files without permission checks, so they follow the managed policy that withholds workspace retrieval.
-		const virtualSearchTools = plan.virtualSessionFs && !isManagedWorkspaceRetrievalWithheld(resolved.resolved) ? createCopilotVirtualSearchTools(plan.virtualSessionFs) : [];
 		const hostToolNames = new Set([...virtualSearchTools, ...shellTools, ...serverTools, ...extensionTools, ...computerUseTools].map(tool => tool.name));
 		const promptOverride = await resolveConfiguredPromptOverride(promptOverrideString, promptOverrideFile, this._fileService, this._logService);
 		const applyToolOverrides = (tools: readonly Tool[]) => promptOverride
@@ -1941,6 +1956,7 @@ export class CopilotSessionLauncher implements ICopilotSessionLauncher {
 			const promptContext: IAgentHostPromptContext = {
 				getSetting: key => this._configurationService.getRootValue(copilotCliConfigSchema, key),
 				hasClientTool: name => names.has(name) && !hostToolNames.has(name),
+				taskToolEnabled: !managedLocal,
 				workspaceless: plan.workspaceless === true,
 				toolSearchActive: toolSearch?.enabled === true,
 			};
