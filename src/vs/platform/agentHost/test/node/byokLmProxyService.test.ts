@@ -150,14 +150,20 @@ suite('ByokLmProxyService', () => {
 
 	test('limits tools per managed local model request without restricting other endpoints in the same session', async () => {
 		const requests: IByokLmChatRequest[] = [];
-		const allowed = ['bash', 'read_bash', 'stop_bash', 'list_bash', 'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'];
-		const names = ['rename_chat', 'session_store_sql', 'task', ...allowed, 'tool_search_tool', 'add_artifact_or_reference', 'other'];
-		const tools = names.map(name => ({ type: 'function', name, description: name, parameters: { type: 'object' } }));
+		const common = ['view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'];
+		const windows = ['powershell', 'read_powershell', 'stop_powershell', 'list_powershell', ...common];
+		const posix = ['bash', 'read_bash', 'stop_bash', 'list_bash', ...common];
+		const extra = ['rename_chat', 'session_store_sql', 'task', 'tool_search_tool', 'add_artifact_or_reference', 'other'];
 		await withProxy(async request => {
 			requests.push(request);
 			return { output: [{ type: 'message', content: [{ type: 'text', text: 'ok' }] }] };
 		}, async handle => {
-			for (const model of ['VS Code Local Models/qwen4-35b-a3b', 'Other/qwen4-35b-a3b', 'VS Code Local Models/muse-glimmer-1.5-30b']) {
+			for (const [model, names] of [
+				['VS Code Local Models/qwen4-35b-a3b', windows],
+				['Other/qwen4-35b-a3b', windows],
+				['VS Code Local Models/muse-glimmer-1.5-30b', posix],
+			] as const) {
+				const tools = [...names, ...extra].map(name => ({ type: 'function', name, description: name, parameters: { type: 'object' } }));
 				const response = await fetch(responsesUrl(handle, 'customendpoint'), {
 					method: 'POST', headers: authHeaders(handle),
 					body: JSON.stringify({ model, input: 'who are you?', tools }),
@@ -166,7 +172,7 @@ suite('ByokLmProxyService', () => {
 				assert.strictEqual(response.status, 200);
 			}
 		});
-		assert.deepStrictEqual(requests.map(request => request.tools?.map(tool => tool.name)), [allowed, names, allowed]);
+		assert.deepStrictEqual(requests.map(request => request.tools?.map(tool => tool.name)), [windows, [...windows, ...extra], posix]);
 	});
 
 	test('managed local models do not regain tools loaded by a previous tool search', async () => {

@@ -8,7 +8,9 @@ import { CopilotToolName } from './copilotToolDisplay.js';
 
 /** Keep the SDK's prompt and the BYOK request on the same managed local model tool budget. */
 export const LOCAL_CHAT_MODEL_TOOLS: ReadonlySet<string> = new Set([
+	// The SDK registers only the shell family available on the host.
 	CopilotToolName.Bash, CopilotToolName.ReadBash, CopilotToolName.StopBash, CopilotToolName.ListBash,
+	CopilotToolName.PowerShell, CopilotToolName.ReadPowerShell, CopilotToolName.StopPowerShell, CopilotToolName.ListPowerShell,
 	CopilotToolName.View, CopilotToolName.Create, CopilotToolName.Edit,
 	CopilotToolName.Grep, CopilotToolName.Glob,
 	CopilotToolName.WebFetch, CopilotToolName.ReadResource,

@@ -4673,7 +4673,11 @@ suite('CopilotSessionLauncher resume config', () => {
 			extraGuidance: instructions?.match(/subagent|task tool|tool search|openBrowserPage/gi),
 			restricted: restricted.tools?.availableTools,
 		}, {
-			tools: ['bash', 'read_bash', 'stop_bash', 'list_bash', 'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'].map(name => `builtin:${name}`),
+			tools: [
+				'bash', 'read_bash', 'stop_bash', 'list_bash',
+				'powershell', 'read_powershell', 'stop_powershell', 'list_powershell',
+				'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user',
+			].map(name => `builtin:${name}`),
 			search: { enabled: false },
 			extraGuidance: null,
 			restricted: ['builtin:view', 'builtin:edit'],
