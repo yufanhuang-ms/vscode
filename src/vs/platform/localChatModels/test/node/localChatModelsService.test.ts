@@ -408,14 +408,15 @@ suite('Local chat models', () => {
 			: [{ is_processing: true, id_task: task, n_prompt_tokens: 4108, n_prompt_tokens_processed: 2060, next_token: [{ n_decoded: decoded }] }], progress);
 		const first = await read();
 		const prefix = '[58434] 0.04.833.144 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   2060, progress = ';
-		progress.acceptLine(`${prefix}0.32, t = 3.51 s / 586.31 tokens per second\n`);
+		const coloredSlot = (line: string) => line.replace(' I slot', ' \x1b[0m\x1b[32mI \x1b[0mslot');
+		progress.acceptLine(coloredSlot(`${prefix}0.32, t = 3.51 s / 586.31 tokens per second\r\r\n`));
 		const midway = await read();
 		const otherWorker = await read(0, '58555');
 		const nextTask = await read(1);
 		progress.acceptLine(`${prefix}1.00, t = 14.41 s / 442.40 tokens per second\n`);
 		const lastBatch = await read();
 		const decoding = await read(0, '58434', 1);
-		progress.acceptLine('[58434] 0.17.343.446 I slot release: id  0 | task 0 | stop processing: n_tokens = 6382, truncated = 0\n');
+		progress.acceptLine(coloredSlot('[58434] 0.17.343.446 I slot release: id  0 | task 0 | stop processing: n_tokens = 6382, truncated = 0\r\r\n'));
 		const reused = await read();
 		const tokens = { phase: 'prefilling', processedTokens: 2060 };
 		assert.deepStrictEqual({ first, midway, otherWorker, nextTask, lastBatch, decoding, reused }, {

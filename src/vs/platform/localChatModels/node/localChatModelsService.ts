@@ -16,6 +16,7 @@ import { FileAccess } from '../../../base/common/network.js';
 import { equals } from '../../../base/common/objects.js';
 import { dirname, join } from '../../../base/common/path.js';
 import { isLinux, isWindows } from '../../../base/common/platform.js';
+import { removeAnsiEscapeCodes } from '../../../base/common/strings.js';
 import { StreamSplitter } from '../../../base/node/nodeStreams.js';
 import { findFreePortFaster } from '../../../base/node/ports.js';
 import { localize } from '../../../nls.js';
@@ -73,7 +74,7 @@ export class LocalChatPrefillProgress {
 	private latest: { port: string; task: number; percent: number } | undefined;
 
 	acceptLine(line: string): void {
-		const slot = /^\[\s*(?<port>\d+)\]\s+.*?\bslot\s+\w+:\s+id\s+\d+\s+\|\s+task\s+(?<task>\d+)\s+\|\s+(?<message>.*)/.exec(line)?.groups;
+		const slot = /^\[\s*(?<port>\d+)\]\s+.*?\bslot\s+\w+:\s+id\s+\d+\s+\|\s+task\s+(?<task>\d+)\s+\|\s+(?<message>.*)/.exec(removeAnsiEscapeCodes(line))?.groups;
 		if (!slot) {
 			return;
 		}
