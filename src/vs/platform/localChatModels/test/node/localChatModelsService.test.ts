@@ -459,6 +459,28 @@ suite('Local chat models', () => {
 		]);
 	});
 
+	test('Qwen 4 4-bit fits 32 GiB RAM and a 12 GiB discrete GPU with the PLE shard on disk', () => {
+		const model = localChatModels.find(model => model.id === 'qwen4-35b-a3b')!;
+		const [small, , large] = model.variants;
+		// Windows reports slightly less than the nominal RAM and VRAM.
+		const ram = 32694 * 1024 ** 2;
+		const adapters = [{ id: 'gpu', vendorId: 0x10DE, description: 'NVIDIA GeForce RTX 3060', capacityBytes: 12110 * 1024 ** 2, unifiedMemory: false }];
+		const devices = parseListDevicesOutput('Vulkan0: NVIDIA GeForce RTX 3060 (12288 MiB, 10542 MiB free)')!;
+		const profiles = [selectLocalChatPc(ram, adapters), selectLocalChatPc(ram, adapters, devices)];
+		assert.deepStrictEqual(profiles.map(pc => {
+			const { capacity, gpuBytes } = localChatMemoryBudget(ram, pc);
+			const required = estimateLocalChatMemory(model, small, 32768, pc);
+			return {
+				hybrid: gpuBytes < required && required <= capacity,
+				allShardsWouldExceedBudget: estimateLocalChatMemory(model, small, 32768) > capacity,
+				oversized: estimateLocalChatMemory(model, large, 32768, pc) > capacity,
+			};
+		}), [
+			{ hybrid: true, allShardsWouldExceedBudget: true, oversized: true },
+			{ hybrid: true, allShardsWouldExceedBudget: true, oversized: true },
+		]);
+	});
+
 	test('switching a sharded variant changes only the weights, and memory accounts for both shards and context', () => {
 		const model = localChatModels.find(model => model.id === 'qwen4-35b-a3b')!;
 		const [small, , large] = model.variants;

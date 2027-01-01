@@ -16,6 +16,8 @@ export interface ILocalChatVariant {
 	readonly bits: number;
 	readonly quantization: string;
 	readonly source: string;
+	/** Bytes read on demand by llama.cpp when the backend supports lazy loading. */
+	readonly lazyBytes?: number;
 	readonly files: readonly { relativePath: string; sizeBytes: number; sha256: string }[];
 }
 
@@ -32,6 +34,8 @@ function qwen4Variant(bits: number, quantization: string, firstBytes: number, fi
 	const prefix = `Qwen4-35B-A3B-${quantization}`;
 	return {
 		source: `${qwen4}/${quantization}`, bits, quantization,
+		// The second shard contains only per_layer_token_embd.weight (PLE).
+		lazyBytes: secondBytes,
 		files: [
 			{ relativePath: `${prefix}-00001-of-00002.gguf`, sizeBytes: firstBytes, sha256: firstHash },
 			{ relativePath: `${prefix}-00002-of-00002.gguf`, sizeBytes: secondBytes, sha256: secondHash },

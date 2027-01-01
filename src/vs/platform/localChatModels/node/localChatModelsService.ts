@@ -58,7 +58,9 @@ const memoryProfiles: Record<LocalChatModel['id'], IGgufModelMetadata> = {
 
 export function estimateLocalChatMemory(model: LocalChatModel, variant: ILocalChatVariant, contextSize: number, pc?: ILocalChatPc): number {
 	const contextBytes = estimateContextMemoryBytes(memoryProfiles[model.id], localChatContextSize(contextSize), { ubatchTokens: localChatUbatch(pc) });
-	return computeFootprintBytes({ primaryBytes: variantDownloadBytes(variant), draftBytes: 0, contextBytes });
+	// llama.cpp's default lazy mode can fall back to resident weights on integrated GPUs.
+	const lazyBytes = pc?.gpu && !pc.gpu.unifiedMemory ? variant.lazyBytes ?? 0 : 0;
+	return computeFootprintBytes({ primaryBytes: variantDownloadBytes(variant) - lazyBytes, draftBytes: 0, contextBytes });
 }
 
 interface ISelectedLocalModel {
