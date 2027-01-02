@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+import { ISettableObservable, observableValue } from '../../../../../base/common/observable.js';
 import { createDecorator } from '../../../../../platform/instantiation/common/instantiation.js';
 import { getNextModelInCycle, isModelHiddenInPicker } from '../../../chat/browser/widget/input/chatInputModelUtils.js';
 import type { IChatInputHostModelSelection } from '../../../chat/browser/widget/input/chatInputPart.js';
@@ -21,6 +22,7 @@ export interface INewChatModelPicker {
 
 export interface INewChatModelPickerService {
 	readonly _serviceBrand: undefined;
+	readonly cloudPlanModel?: ISettableObservable<string | undefined>;
 	readonly activePicker: INewChatModelPicker | undefined;
 	registerModelPicker(modelPicker: INewChatModelPicker): IDisposable;
 	openModelPicker(): void;
@@ -33,6 +35,8 @@ export class NewChatModelPickerService implements INewChatModelPickerService {
 	declare readonly _serviceBrand: undefined;
 
 	private readonly _modelPickers = new Set<INewChatModelPicker>();
+
+	readonly cloudPlanModel = observableValue<string | undefined>(this, undefined);
 
 	constructor(private readonly _focusInput: () => void = () => { }) { }
 

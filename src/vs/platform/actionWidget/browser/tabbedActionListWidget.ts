@@ -99,6 +99,8 @@ export interface ITabDescriptor {
 	readonly id: string;
 	/** Visible label. Defaults to {@link id}. Localize at the call site. */
 	readonly label?: string;
+	/** Short label beside the icon when the tab is inactive and `tabLabels` is `active`. */
+	readonly inactiveLabel?: string;
 	/** Hover tooltip. Defaults to {@link label} ?? {@link id}. */
 	readonly tooltip?: string;
 	/**
@@ -176,8 +178,8 @@ export interface ITabbedActionListShowOptions<T> {
 	/** Optional icon buttons rendered after the tabs. */
 	readonly tabBarActions?: readonly ITabBarAction[];
 	/**
-	 * When tabs show their label beside their icon. `active` labels only the active tab,
-	 * and a tab with no icon always shows its label. Defaults to `always`.
+	 * When tabs show their label beside their icon. `active` labels the active tab and
+	 * tabs with an `inactiveLabel`. A tab with no icon always shows its label. Defaults to `always`.
 	 */
 	readonly tabLabels?: 'always' | 'active' | 'never';
 	/**
@@ -387,7 +389,8 @@ export class TabbedActionListWidget extends Disposable {
 					const iconPrefix = tab.icon && ThemeIcon.isThemeIcon(tab.icon) ? `$(${tab.icon.id})` : '';
 					const labelMode = options.tabLabels ?? 'always';
 					const showsLabel = !tab.icon || labelMode === 'always' || (labelMode === 'active' && tab.id === activeTab);
-					return [tab.id, showsLabel ? (iconPrefix ? `${iconPrefix} ${label}` : label) : iconPrefix] as const;
+					const text = showsLabel ? label : labelMode === 'active' ? tab.inactiveLabel : undefined;
+					return [tab.id, text ? (iconPrefix ? `${iconPrefix} ${text}` : text) : iconPrefix] as const;
 				}));
 
 				const radio = renderDisposables.add(new Radio({
@@ -399,6 +402,9 @@ export class TabbedActionListWidget extends Disposable {
 				tabStrip.appendChild(radio.domNode);
 				options.tabs.forEach((tab, index) => {
 					const element = radio.optionElements[index];
+					if (element && options.tabLabels === 'active' && tab.inactiveLabel && tab.id !== activeTab) {
+						element.classList.add('tabbed-action-list-inactive-label');
+					}
 					if (element && tab.icon && !ThemeIcon.isThemeIcon(tab.icon)) {
 						// A button only styles itself as a text button once it has text, which a tab
 						// showing just its image never gets, so it would lose the other tabs' styling.
@@ -1148,7 +1154,7 @@ export class TabbedActionListWidget extends Disposable {
 			// icon across the space it filled.
 			const previousText = previousTexts?.get(tabs[index].id);
 			const currentText = texts.get(tabs[index].id);
-			if (to.width < from.width && previousText !== undefined && previousText !== currentText) {
+			if (to.width < from.width && previousText !== undefined && previousText !== currentText && !tabs[index].inactiveLabel) {
 				store.add(this._holdLabelWhileShrinking(radio, index, element, animation, previousText));
 			}
 		}

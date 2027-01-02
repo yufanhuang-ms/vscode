@@ -1743,6 +1743,47 @@ suite('LanguageModelPicker', () => {
 		});
 	}
 
+	test('labels the managed local models tab before selection without expanding other providers', () => {
+		const original = 'customendpoint/VS Code Local Models/qwen4-35b-a3b';
+		const local = model('Qwen 4 35B');
+		const { popup, anchor, context, dismiss, picker } = createPicker({
+			realContextView: true,
+			showManageModels: true,
+			models: [models[0], {
+				identifier: `${SessionType.AgentHostCopilot}:${original}`,
+				metadata: { ...local.metadata, vendor: SessionType.AgentHostCopilot, modelGroup: { id: 'customendpoint' }, byokModelIdentifier: original },
+			}, { identifier: 'ollama/local', metadata: { ...local.metadata, vendor: 'ollama' } }],
+			selectedModelId: models[0].identifier,
+		});
+		dismiss();
+		const style = anchor.parentElement!.style;
+		style.setProperty('--vscode-spacing-sizeNone', '0px');
+		style.setProperty('--vscode-spacing-size20', '2px');
+		style.setProperty('--vscode-spacing-size40', '4px');
+		style.setProperty('--vscode-codiconFontSize', '16px');
+		style.fontSize = '13px';
+		picker.showChat(anchor, context);
+		const tab = () => element(popup, '.chat-model-picker-tabbar [aria-label="Customendpoint"]');
+		const inactiveTab = () => {
+			const button = tab();
+			const label = element(button, 'span:not(.codicon)');
+			return {
+				text: button.innerText.trim(),
+				fits: label.clientWidth > 0 && label.scrollWidth <= label.clientWidth && button.scrollWidth <= button.clientWidth,
+				overflow: element(popup, '[data-id="overflow"]').offsetWidth > 0,
+			};
+		};
+		const inactive = inactiveTab();
+		const other = element(popup, '.chat-model-picker-tabbar [aria-label="Ollama"]').textContent?.trim();
+		tab().click();
+		const active = tab().textContent?.trim();
+		element(popup, '.chat-model-picker-tabbar [aria-label="Copilot"]').click();
+		const expected = { text: 'Local Models', fits: true, overflow: false };
+		assert.deepStrictEqual({ inactive, active, other, restored: inactiveTab() }, {
+			inactive: expected, active: 'Customendpoint', other: '', restored: expected,
+		});
+	});
+
 	test('rebuilds provider tabs when the open picker gains or loses a provider', () => {
 		const ollamaModel = model('Local');
 		const ollama = { ...ollamaModel, identifier: 'ollama/local', metadata: { ...ollamaModel.metadata, vendor: 'ollama' } };

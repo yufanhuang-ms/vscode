@@ -143,6 +143,7 @@ import { ChatInputSessionLinkDetector, linkSessionMentions } from './input/edito
 import { getInlineRequestAttachments, recoverAttachmentMentions } from '../../common/attachments/chatInlineAttachments.js';
 import { ChatEditorOptions } from './chatOptions.js';
 import { ChatInputNotificationWidget } from './input/chatInputNotificationWidget.js';
+import { getLocalChatPlan } from './input/localChatPlanner.js';
 import { ChatCodeBlockContentProvider, CodeBlockPart } from './chatContentParts/codeBlockPart.js';
 import { autorun, autorunHandleChanges, autorunPerKeyedItem, autorunSelfDisposable, constObservable, derived, IObservable, observableFromEvent, observableSignal, observableSignalFromEvent, observableValue } from '../../../../../base/common/observable.js';
 import { basename, isEqual } from '../../../../../base/common/resources.js';
@@ -3367,7 +3368,8 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 		const explicitFileOrImageVariables = variables.filter(isExplicitFileOrImageVariableEntry);
 		const explicitImageVariables = explicitFileOrImageVariables.filter(variable => variable.kind === 'image');
 		const explicitFileOrDirectoryVariables = variables.filter(variable => variable.kind === 'file' || variable.kind === 'directory' || isPasteVariableEntry(variable));
-		const otherVariables = variables.filter(variable => !isExplicitFileOrImageVariableEntry(variable) && !isPasteVariableEntry(variable));
+		const cloudPlan = !isStickyScrollRow && !element.confirmation ? getLocalChatPlan(variables) : undefined;
+		const otherVariables = variables.filter(variable => variable !== cloudPlan?.attachment && !isExplicitFileOrImageVariableEntry(variable) && !isPasteVariableEntry(variable));
 		const isStickyAndEditing = !element.confirmation && isStickyScrollRow && element.id === this.viewModel?.editing?.id;
 		if (!element.confirmation && !isStickyAndEditing) {
 			const requestMarkdown = isStickyScrollRow && requestSummary ? new MarkdownString(requestSummary) : this.getRequestMarkdown(element, explicitFileOrImageVariables, new Set(inlineAttachments.keys()));
@@ -3564,6 +3566,13 @@ export class ChatListItemRenderer extends Disposable implements ITreeRenderer<Ch
 				codeBlockStartIndex += newPart.codeblocks?.length ?? 0;
 			}
 		});
+
+		if (cloudPlan) {
+			const plan = dom.append(templateData.value, dom.$('.chat-cloud-plan'));
+			dom.append(plan, dom.$('strong', undefined, cloudPlan.attachment.name));
+			dom.append(plan, dom.$('.chat-cloud-plan-body', undefined, cloudPlan.text));
+			hasRequestContent = true;
+		}
 
 		if (templateData.renderedParts) {
 			dispose(templateData.renderedParts);

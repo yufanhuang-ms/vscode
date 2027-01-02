@@ -504,6 +504,7 @@ export class SharedChatInputComposer extends Disposable implements INewSessionCo
 	private _createHostModelSelection(): IChatInputHostModelSelection {
 		return {
 			...createSessionModelCommands(this._modelSelection, this.languageModelsService),
+			cloudPlanModel: this._newChatModelPickerService.cloudPlanModel,
 			state: this._modelSelection.state,
 			openPicker: () => this.openModelPicker(),
 			selectModel: modelIdentifier => this._newChatModelPickerService.switchToModel(modelIdentifier),
@@ -1395,6 +1396,19 @@ export class SharedChatInputComposer extends Disposable implements INewSessionCo
 				userInteraction?.cancel('notDispatched');
 				return false;
 			}
+			let cloudPlan: IChatRequestVariableEntry | undefined;
+			if (!handled && isInputAlive() && widget.input.cloudPlanEnabled?.get() && !this.options.modelPickerComparison?.summary.get()) {
+				if (isDraftReplaced() || this.options.session.get() !== session || rawQuery !== widget.getInput()) {
+					userInteraction?.cancel('notDispatched');
+					this._notifyInputReplaced();
+					return false;
+				}
+				cloudPlan = await widget.input.prepareCloudPlan(query);
+				if (!cloudPlan || !isInputAlive() || this.options.modelPickerComparison?.summary.get() || widget.input.isManagedSettingsRefreshBlocked) {
+					userInteraction?.cancel('notDispatched');
+					return false;
+				}
+			}
 			// The handler can wait, during which the composer can be closed or move to another draft, also with the same input:
 			// the request is for the draft it was written for, so it is never sent to another, nor once that is closed, and the
 			// input, now another draft's, stays as it is, also where the handler acted on the request, which then dropped nothing.
@@ -1440,6 +1454,9 @@ export class SharedChatInputComposer extends Disposable implements INewSessionCo
 			const sentAttachments = attachments.map(entry => entry.range && queryOffset
 				? { ...entry, range: { start: entry.range.start - queryOffset, endExclusive: entry.range.endExclusive - queryOffset } }
 				: entry);
+			if (cloudPlan) {
+				sentAttachments.push(cloudPlan);
+			}
 			const accepted = await this.options.sendRequest({ query, attachments: sentAttachments.length > 0 ? sentAttachments : undefined, background, userInteraction, attemptId });
 			if (!accepted) {
 				userInteraction?.cancel('notDispatched');

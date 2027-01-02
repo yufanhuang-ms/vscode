@@ -4567,6 +4567,7 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			}
 			return;
 		}
+		let cloudPlan: IChatRequestVariableEntry | undefined;
 		if (isUserQuery) {
 			if (this._preSubmitInFlight) {
 				// Submitted again while a handler holds the draft: that submission goes on once it answers
@@ -4575,6 +4576,8 @@ export class ChatWidget extends Disposable implements IChatWidget {
 			const sourceModel = this.viewModel.model;
 			const sourceInput = this.input;
 			const sourceAttachments = this._getAttachmentIds();
+			const draftChanged = () => this._store.isDisposed || !this.visible || this.input !== sourceInput || this.viewModel?.model !== sourceModel
+				|| this.getInput() !== inputValue || !equals(this._getAttachmentIds(), sourceAttachments);
 			let preSubmitResult: IChatSubmitRequestResult;
 			this._preSubmitInFlight = true;
 			try {
@@ -4582,13 +4585,21 @@ export class ChatWidget extends Disposable implements IChatWidget {
 					sessionResource: this.viewModel.sessionResource,
 					input: inputValue,
 				});
+				if (preSubmitResult.outcome === ChatSubmitRequestOutcome.Continue && !runsHere && !options.preserveInput && sourceInput.cloudPlanEnabled?.get()) {
+					if (draftChanged() || this.isSubmissionBlockedByManagedSettingsRefresh()) {
+						return;
+					}
+					cloudPlan = await sourceInput.prepareCloudPlan(inputValue);
+					if (!cloudPlan || draftChanged()) {
+						return;
+					}
+				}
 			} finally {
 				this._preSubmitInFlight = false;
 			}
 			// A handler that held the submission: where the widget closed, hid or moved to another chat meanwhile, or the
 			// draft was edited, it is neither sent nor cleared, so the draft stays as it is with its own chat
-			if (preSubmitResult.held && (this._store.isDisposed || !this.visible || this.input !== sourceInput || this.viewModel?.model !== sourceModel
-				|| this.getInput() !== inputValue || !equals(this._getAttachmentIds(), sourceAttachments))) {
+			if (preSubmitResult.held && draftChanged()) {
 				return;
 			}
 			if (preSubmitResult.outcome === ChatSubmitRequestOutcome.Cancelled) {
@@ -4621,6 +4632,9 @@ export class ChatWidget extends Disposable implements IChatWidget {
 				? new ChatRequestVariableSet()
 				: options?.enableImplicitContext === false ? this.input.getAttachedContext() : this.input.getAttachedAndImplicitContext(),
 		};
+		if (cloudPlan) {
+			requestInputs.attachedContext.add(cloudPlan);
+		}
 
 		const attachedContext = this._getAttachedContextForConcurrentSlashCommand(options.preserveInput);
 		if (!options.suggestedRequestId && await this._executeSlashCommandDuringRequest(requestInputs.input, { attachedContext }, isUserQuery, options.preserveFocus, optimisticInput)) {

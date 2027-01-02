@@ -4676,7 +4676,7 @@ suite('CopilotSessionLauncher resume config', () => {
 			tools: [
 				'bash', 'read_bash', 'stop_bash', 'list_bash',
 				'powershell', 'read_powershell', 'stop_powershell', 'list_powershell',
-				'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user',
+				'view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user', 'task_complete',
 			].map(name => `builtin:${name}`),
 			search: { enabled: false },
 			extraGuidance: null,

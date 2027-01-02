@@ -150,7 +150,7 @@ suite('ByokLmProxyService', () => {
 
 	test('limits tools per managed local model request without restricting other endpoints in the same session', async () => {
 		const requests: IByokLmChatRequest[] = [];
-		const common = ['view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user'];
+		const common = ['view', 'create', 'edit', 'grep', 'glob', 'web_fetch', 'read_resource', 'ask_user', 'task_complete'];
 		const windows = ['powershell', 'read_powershell', 'stop_powershell', 'list_powershell', ...common];
 		const posix = ['bash', 'read_bash', 'stop_bash', 'list_bash', ...common];
 		const extra = ['rename_chat', 'session_store_sql', 'task', 'tool_search_tool', 'add_artifact_or_reference', 'other'];

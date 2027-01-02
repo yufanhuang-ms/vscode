@@ -19,7 +19,7 @@ import { COPILOT_VENDOR_ID, IChatMessage, ILanguageModelChatRequestOptions, ILan
 export const IChatUtilityModelService = createDecorator<IChatUtilityModelService>('chatUtilityModelService');
 
 /** The core feature making a utility model request, used to attribute it in logs and telemetry. */
-export type ChatUtilityModelPurpose = 'thinkingTitle' | 'goalSummary' | 'toolRiskAssessment' | 'editExplanation' | 'dictationCleanup' | 'issueTitle';
+export type ChatUtilityModelPurpose = 'thinkingTitle' | 'goalSummary' | 'toolRiskAssessment' | 'editExplanation' | 'dictationCleanup' | 'issueTitle' | 'localChatPlan';
 
 /** The model a utility request runs on: a model identifier from {@link ILanguageModelsService.selectLanguageModels}, or a model of the connected agent host. */
 export type ChatUtilityModel = string | IAgentHostUtilityModel;

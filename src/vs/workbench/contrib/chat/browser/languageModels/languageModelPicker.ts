@@ -30,6 +30,7 @@ import { IManagedSettingsService } from '../../../../../platform/policy/common/c
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+import { getLocalChatModel } from '../../../../../platform/localChatModels/common/localChatModels.js';
 import { IContextViewService } from '../../../../../platform/contextview/browser/contextView.js';
 import { defaultButtonStyles, defaultSelectBoxStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
@@ -598,6 +599,8 @@ export class LanguageModelPicker extends Disposable {
 			tabs: destinations.map((destination): ITabDescriptor => ({
 				id: destination.id,
 				label: destination.label,
+				inactiveLabel: destination.models.some(model => getLocalChatModel(model.metadata.byokModelIdentifier ?? model.identifier))
+					? localize('chat.modelPicker.localModelsTab', "Local Models") : undefined,
 				icon: destination.icon,
 				tooltip: destination.label,
 			})),

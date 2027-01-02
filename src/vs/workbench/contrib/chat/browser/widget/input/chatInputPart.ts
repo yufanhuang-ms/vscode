@@ -33,7 +33,7 @@ import { ResourceSet } from '../../../../../../base/common/map.js';
 import { MarshalledId } from '../../../../../../base/common/marshallingIds.js';
 import { Schemas } from '../../../../../../base/common/network.js';
 import { mixin } from '../../../../../../base/common/objects.js';
-import { autorun, constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, observableFromEvent, observableSignalFromEvent, observableValue, transaction } from '../../../../../../base/common/observable.js';
+import { autorun, constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, observableFromEvent, observableSignalFromEvent, observableValue, runOnChange, transaction } from '../../../../../../base/common/observable.js';
 import { isMacintosh, isWeb, OS } from '../../../../../../base/common/platform.js';
 import { AgentSandboxEnabledSettingValue, AgentSandboxSettingId, isAgentSandboxEnabledValue, isTerminalSandboxSupported } from '../../../../../../platform/sandbox/common/settings.js';
 import { IRemoteAgentService } from '../../../../../services/remote/common/remoteAgentService.js';
@@ -111,6 +111,7 @@ import { isAutoApprovePolicyRestricted, isAutoApproveValuePolicyRestricted } fro
 import { IChatEditingSession, IEditSessionEntryDiff, IModifiedFileEntry, ModifiedFileEntryState } from '../../../common/editing/chatEditingService.js';
 import { ILanguageModelChatMetadata, ILanguageModelChatMetadataAndIdentifier, ILanguageModelsService, isAutoLanguageModel } from '../../../common/languageModels.js';
 import { ChatInputModelSelectionController, IChatInputModelSelectionRuntime } from './chatInputModelSelectionController.js';
+import { LocalChatPlanner } from './localChatPlanner.js';
 import { ChatSessionWorkingSet, ChatSessionWorkingSetKeptChanges, IChatSessionWorkingSetKeep, IChatSessionWorkingSetUndo } from './chatSessionWorkingSet.js';
 import { ChatModelConfigurationStore } from './chatModelConfigurationStore.js';
 import { AgentHostAutoTierScope } from '../../agentSessions/agentHost/agentHostAutoTierScope.js';
@@ -422,6 +423,7 @@ export interface IChatInputPartOptions {
  * model or remember picks for other inputs.
  */
 export interface IChatInputHostModelSelection extends IChatInputNotificationModelSelection {
+	readonly cloudPlanModel?: ISettableObservable<string | undefined>;
 	switchToNextModel(): void;
 	switchToNextPinnedModel(): void;
 	switchModel(model: Pick<ILanguageModelChatMetadata, 'vendor' | 'id' | 'family'>): void;
@@ -995,6 +997,9 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	private readonly _modelSelectionDiagnostics: ChatModelSelectionDiagnostics;
 	private readonly _modelSelectionController: ChatInputModelSelectionController;
 	private readonly _currentLanguageModel: IObservable<ILanguageModelChatMetadataAndIdentifier | undefined>;
+	private readonly _cloudPlanModel: ISettableObservable<string | undefined> | undefined;
+	readonly cloudPlanEnabled: IObservable<boolean> | undefined;
+	private readonly _cloudPlanner = this._register(new MutableDisposable<LocalChatPlanner>());
 	private _lastAnnouncedModelId: string | undefined;
 	private readonly _modelSelectionRuntime: IChatInputModelSelectionRuntime;
 
@@ -1015,6 +1020,27 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 
 	get currentLanguageModel() {
 		return this._currentLanguageModel.get()?.identifier;
+	}
+
+	async prepareCloudPlan(query: string): Promise<IChatRequestVariableEntry | undefined> {
+		const plannerId = this._cloudPlanModel?.get();
+		if (!plannerId || this.isManagedSettingsRefreshBlocked) {
+			return undefined;
+		}
+		this._cloudPlanModel?.set(undefined, undefined);
+		const planner = this._cloudPlanner.value = this.instantiationService.createInstance(LocalChatPlanner, this.inputUri);
+		try {
+			return await planner.plan(query, this._currentLanguageModel.get(), plannerId);
+		} finally {
+			if (this._cloudPlanner.value === planner) {
+				this._cloudPlanner.clear();
+			}
+		}
+	}
+
+	private _resetCloudPlan(): void {
+		this._cloudPlanModel?.set(undefined, undefined);
+		this._cloudPlanner.clear();
 	}
 
 	/** Changes when this input makes an explicit model or model configuration choice. */
@@ -1295,6 +1321,11 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 		this._currentLanguageModel = hostModelSelection
 			? derived(this, reader => hostModelSelection.state.read(reader).currentModel)
 			: this._modelSelectionController.currentModel;
+		if (this.location === ChatAgentLocation.Chat) {
+			this._cloudPlanModel = hostModelSelection ? hostModelSelection.cloudPlanModel : observableValue<string | undefined>(this, undefined);
+			this.cloudPlanEnabled = this._cloudPlanModel?.map(id => id !== undefined);
+			this._register(runOnChange(this._currentLanguageModel.map(model => model?.identifier), () => this._resetCloudPlan()));
+		}
 		this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, undefined, this._store)(event => {
 			this._modelSelectionDiagnostics.logStorageChange(event, this._currentLanguageModel.get()?.identifier);
 		}));
@@ -1810,6 +1841,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	private _createModelPickerDelegate(): IModelPickerDelegate {
 		return {
 			isSessionLoading: this.options.isSessionLoading,
+			cloudPlanModel: this._cloudPlanModel,
 			currentModel: this._currentLanguageModel,
 			setModel: (model: ILanguageModelChatMetadataAndIdentifier) => {
 				const previousModelIdentifier = this._currentLanguageModel.get()?.identifier;
@@ -3794,6 +3826,9 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	}
 
 	private handleViewModelChange(e: IChatWidgetViewModelChangeEvent): void {
+		if (!isEqual(e.previousSessionResource, e.currentSessionResource)) {
+			this._resetCloudPlan();
+		}
 		this.updateDeferredNotificationsEligibility(e);
 		transaction(observableTransaction => {
 			try {

@@ -98,8 +98,21 @@
 }
 
 .chat-input-picker-item .action-label.model-picker-split .model-picker-config,
+.chat-input-picker-item .action-label.model-picker-split .model-picker-cloud-plan,
+.chat-input-picker-item .action-label.model-picker-split .model-picker-cloud-plan-select,
 .chat-input-picker-item .action-label.model-picker-split .model-picker-unload {
 	flex-shrink: 0;
+}
+
+.chat-input-picker-item .action-label.model-picker-split > :is(.model-picker-cloud-plan, .model-picker-cloud-plan-select) {
+	width: auto;
+	padding-inline: var(--vscode-spacing-size40);
+}
+
+.chat-input-picker-item .action-label.model-picker-split:not(.disabled) > .model-picker-cloud-plan[aria-pressed='true'] {
+	background-color: var(--vscode-inputOption-activeBackground);
+	color: var(--vscode-inputOption-activeForeground);
+	box-shadow: inset 0 0 0 var(--vscode-strokeThickness) var(--vscode-inputOption-activeBorder);
 }
 
 .chat-input-picker-item .action-label.model-picker-split .model-picker-section .codicon {
@@ -462,15 +475,15 @@
 	margin: var(--vscode-spacing-sizeNone);
 }
 
-/* Let the active tab label yield space first without clipping its control surface. */
-.action-widget .chat-model-picker-tabbar .monaco-custom-radio .monaco-button.active {
+/* Measure tabs with visible labels at their content width, not as square icon buttons. */
+.action-widget .chat-model-picker-tabbar .monaco-custom-radio .monaco-button:is(.active, .tabbed-action-list-inactive-label) {
 	flex: 0 1 auto;
 	width: auto;
 	gap: var(--vscode-spacing-size40);
 	padding: var(--vscode-spacing-sizeNone) var(--vscode-spacing-size60);
 }
 
-.action-widget .chat-model-picker-tabbar .monaco-custom-radio .monaco-button.active > span:not(.codicon) {
+.action-widget .chat-model-picker-tabbar .monaco-custom-radio .monaco-button:is(.active, .tabbed-action-list-inactive-label) > span:not(.codicon) {
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;

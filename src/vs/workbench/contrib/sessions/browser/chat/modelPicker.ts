@@ -68,6 +68,7 @@ export class ModelPicker extends Disposable {
 		const currentModel = derived(this, reader => this._selectionModel.state.read(reader).currentModel);
 
 		this._delegate = {
+			cloudPlanModel: this._newChatModelPickerService.cloudPlanModel,
 			comparison: this._selectionModel.comparison,
 			comparisonBusy: this._selectionModel.comparisonBusy,
 			showPicker: (anchor, configuration) => {

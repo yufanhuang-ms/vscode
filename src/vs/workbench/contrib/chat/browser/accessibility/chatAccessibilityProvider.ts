@@ -16,6 +16,7 @@ import { IKeybindingService } from '../../../../../platform/keybinding/common/ke
 import { AccessibilityVerbositySettingId } from '../../../accessibility/browser/accessibilityConfiguration.js';
 import { getTerminalExecutionTargetDescription, migrateLegacyTerminalToolSpecificData } from '../../common/chat.js';
 import { getExplicitFileOrImageAttachmentSummary } from '../../common/attachments/chatVariableEntries.js';
+import { getLocalChatPlan } from '../widget/input/localChatPlanner.js';
 import { IChatToolInvocation } from '../../common/chatService/chatService.js';
 import { IChatResponseViewModel, isSuggestedRequestVM, isRequestVM, isResponseVM, isScheduledRequestVM } from '../../common/model/chatViewModel.js';
 import { isToolResultInputOutputDetails, isToolResultOutputDetails, toolContentToA11yString } from '../../common/tools/languageModelToolsService.js';
@@ -130,6 +131,10 @@ export class ChatAccessibilityProvider implements IListAccessibilityProvider<Cha
 				|| '';
 			if (isNextActionPredictionSteerMessage(element.agentHostMetadata)) {
 				return localize('assistantSteerRequestAria', "Steered by your assistant: {0}", text);
+			}
+			const plan = getLocalChatPlan(element.variables);
+			if (plan) {
+				return localize('chat.request.cloudPlan', "{0}\n{1}: {2}", text, plan.attachment.name, plan.text);
 			}
 			return text;
 		}

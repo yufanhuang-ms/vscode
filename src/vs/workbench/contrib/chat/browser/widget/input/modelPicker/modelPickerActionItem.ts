@@ -11,7 +11,7 @@ import { BaseActionViewItem } from '../../../../../../../base/browser/ui/actionb
 import { IAction } from '../../../../../../../base/common/actions.js';
 import { escapeMarkdownSyntaxTokens, MarkdownString } from '../../../../../../../base/common/htmlContent.js';
 import { MutableDisposable } from '../../../../../../../base/common/lifecycle.js';
-import { autorun, IObservable } from '../../../../../../../base/common/observable.js';
+import { autorun, IObservable, ISettableObservable } from '../../../../../../../base/common/observable.js';
 import { localize } from '../../../../../../../nls.js';
 import type { IAgentConnection } from '../../../../../../../platform/agentHost/common/agentService.js';
 import { IContextKeyService } from '../../../../../../../platform/contextkey/common/contextkey.js';
@@ -38,6 +38,7 @@ export interface IModelPickerPresentationOptions {
 }
 
 export interface IModelPickerDelegate {
+	readonly cloudPlanModel?: ISettableObservable<string | undefined>;
 	readonly isSessionLoading?: IObservable<boolean>;
 	readonly comparison?: IModelPickerComparison;
 	/** Whether a committed comparison is currently being submitted. */

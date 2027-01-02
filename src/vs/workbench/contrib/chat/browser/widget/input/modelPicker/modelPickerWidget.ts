@@ -58,6 +58,7 @@ import { getCacheBreakNotices } from './modelPickerCacheNotices.js';
 import { createManageModelsAction, getModelPickerControlModels, shouldShowManageModelsAction } from '../../../languageModels/modelPickerItems.js';
 import { requiresNewerVSCode } from '../../../languageModels/modelPickerItemPrimitives.js';
 import { renderModelConfigurationButton } from './modelPickerConfiguration.js';
+import { CloudPlanPicker } from './modelPickerCloudPlan.js';
 import { getCompactModelPickerIcon } from '../../../languageModels/modelProviderIcons.js';
 import { ILanguageModelPickerChatInput, LanguageModelPicker } from '../../../languageModels/languageModelPicker.js';
 import { IModelPickerOpenTrigger, ModelPickerTelemetrySession } from './modelPickerTelemetry.js';
@@ -153,6 +154,7 @@ export class ModelPickerWidget extends Disposable {
 	private _badgeIcon: HTMLElement | undefined;
 	private _nameButton: HTMLElement | undefined;
 	private _configButton: HTMLElement | undefined;
+	private _cloudPlanPicker: Lazy<CloudPlanPicker> | undefined;
 	private _unloadButton: Lazy<Button> | undefined;
 	private readonly _inference = derived(this, reader => {
 		const model = this._delegate.currentModel.read(reader);
@@ -203,7 +205,7 @@ export class ModelPickerWidget extends Disposable {
 			// Preserve fractional text widths so rounding does not leave space after the readout.
 			configurationWidth = this._configButton.getBoundingClientRect().width + margins;
 		}
-		const minimumWidth = nameWidth + configurationWidth + (this._unloadButton?.rawValue?.element.offsetWidth ?? 0);
+		const minimumWidth = nameWidth + configurationWidth + (this._cloudPlanPicker?.rawValue?.width ?? 0) + (this._unloadButton?.rawValue?.element.offsetWidth ?? 0);
 		if (this._minimumWidth !== minimumWidth) {
 			this._minimumWidth = minimumWidth;
 			this._onDidChangeMinimumWidth.fire(minimumWidth);
@@ -449,6 +451,7 @@ export class ModelPickerWidget extends Disposable {
 		if (this._domNode) {
 			this._domNode.classList.toggle('disabled', !enabled);
 			this._domNode.setAttribute('aria-disabled', String(!enabled));
+			this._cloudPlanPicker?.rawValue?.setEnabled(enabled);
 			const unload = this._unloadButton?.rawValue;
 			if (unload) {
 				unload.enabled = enabled && !!this._inference.get()?.unload;
@@ -547,12 +550,21 @@ export class ModelPickerWidget extends Disposable {
 		this._configButton.classList.add('model-picker-section', 'model-picker-config', 'model-picker-config-summary');
 		this._configButton.style.display = 'none';
 		const hoverDelegate = this._register(createInstantHoverDelegate());
-		this._unloadButton = new Lazy(() => {
+		const createLocalButton = (className: string) => {
 			const button = this._register(new Button(this._domNode!, {
 				...getButtonStyles({ buttonBackground: undefined, buttonForeground: undefined, buttonHoverBackground: undefined, buttonBorder: undefined }),
 				hoverDelegate
 			}));
-			button.element.classList.add('chat-input-picker-split-button', 'model-picker-section', 'model-picker-unload');
+			button.element.classList.add('chat-input-picker-split-button', 'model-picker-section', className);
+			return button;
+		};
+		const cloudPlan = this._delegate.cloudPlanModel;
+		if (cloudPlan) {
+			this._cloudPlanPicker = new Lazy(() => this._register(this._instantiationService.createInstance(CloudPlanPicker,
+				createLocalButton('model-picker-cloud-plan'), createLocalButton('model-picker-cloud-plan-select'), cloudPlan, this._contextViewLayer)));
+		}
+		this._unloadButton = new Lazy(() => {
+			const button = createLocalButton('model-picker-unload');
 			button.element.appendChild(renderIcon(Codicon.debugDisconnectCompact));
 			this._register(button.onDidClick(e => {
 				e?.stopPropagation();
@@ -1063,6 +1075,13 @@ export class ModelPickerWidget extends Disposable {
 			renderModelConfigurationButton(this._configButton, shownModel, configurationAccess, singleButton || !!comparisonSummary || minimal || compact || noModelsAvailable || pendingAutoModel, routingTier?.label, localModelReadout, inference?.label);
 		}
 		const configVisible = !!this._configButton && this._configButton.style.display !== 'none';
+		const localModel = selectedModel && getLocalChatModel(selectedModel.metadata.byokModelIdentifier ?? selectedModel.identifier);
+		const showCloudPlan = !!this._cloudPlanPicker && !!localModel && !comparisonSummary && !noModelsAvailable && !singleButton;
+		if (showCloudPlan) {
+			this._cloudPlanPicker?.value.show(modelLabel, !this._domNode.classList.contains('disabled'));
+		} else {
+			this._cloudPlanPicker?.rawValue?.hide(this._nameButton);
+		}
 		if (configVisible && inference && this._unloadButton) {
 			const button = this._unloadButton.value;
 			button.element.style.display = '';
@@ -1085,7 +1104,7 @@ export class ModelPickerWidget extends Disposable {
 		// Only a name that collapses to its icon becomes the compact square; without an
 		// icon to collapse to, the name keeps its label and stays a regular chip.
 		this._domNode.classList.toggle('compact', compact && !showModelLabel);
-		this._domNode.classList.toggle('icon-only', !showModelLabel && !configVisible);
+		this._domNode.classList.toggle('icon-only', !showModelLabel && !configVisible && !showCloudPlan);
 		this._domNode.classList.toggle('comparison-busy', comparisonBusy);
 
 		// Aria — name the control "Models" to match the visible label; the comma

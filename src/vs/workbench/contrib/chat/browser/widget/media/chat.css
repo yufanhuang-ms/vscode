@@ -849,6 +849,19 @@
 	overflow-wrap: anywhere;
 }
 
+.interactive-request .chat-cloud-plan {
+	align-self: stretch;
+	margin-top: var(--vscode-spacing-size80);
+	padding-left: var(--vscode-spacing-size120);
+	border-left: var(--vscode-strokeThickness) solid var(--vscode-chat-requestBorder, var(--vscode-widget-border));
+	user-select: text;
+}
+
+.interactive-request .chat-cloud-plan-body {
+	white-space: pre-wrap;
+	margin-top: var(--vscode-spacing-size40);
+}
+
 .chat-list-at-bottom .chat-progress-reservable > .value:has(> .rendered-markdown:last-child) {
 	padding-bottom: calc(var(--vscode-spacing-size360) + var(--vscode-strokeThickness));
 }

@@ -14,7 +14,7 @@ export const LOCAL_CHAT_MODEL_TOOLS: ReadonlySet<string> = new Set([
 	CopilotToolName.View, CopilotToolName.Create, CopilotToolName.Edit,
 	CopilotToolName.Grep, CopilotToolName.Glob,
 	CopilotToolName.WebFetch, CopilotToolName.ReadResource,
-	CopilotToolName.AskUser,
+	CopilotToolName.AskUser, CopilotToolName.TaskComplete,
 ]);
 
 /**
